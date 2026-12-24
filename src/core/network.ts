@@ -16,6 +16,7 @@ export interface LaneSeg {
   path: Path
   zAt: (s: number) => number
   speed: number
+  desired: number
   width: number
   out: ConnSeg[]
   sides: Link[]
@@ -56,6 +57,8 @@ export interface Network {
 }
 
 const CHANGE_COST = 100
+/** Extra cost of a turn that may have to wait, in the same units as distance at full speed. */
+const WAIT_COST = { free: 0, yield: 40, stop: 120, signal: 120 }
 /** The tail of a car turning off is not clear until a little after its path is, m. */
 const SWING = 1.5
 /** Lanes must run side by side at least this far, m, for a car to change between them. */
@@ -96,7 +99,7 @@ export function buildNetwork(graph: LaneGraph): Network {
     const path = new Path(l.pts)
     const seg: LaneSeg = {
       kind: 'lane', i: segs.length, id: l.id, path, zAt: levels(l, path),
-      speed: l.speed, width: l.width, out: [], sides: [],
+      speed: l.speed, desired: l.desired ?? l.speed, width: l.width, out: [], sides: [],
     }
     segs.push(seg)
     lanes.set(l.id, seg)
@@ -137,6 +140,10 @@ export function buildNetwork(graph: LaneGraph): Network {
     }
   }
 
+  // Routes compare time, not distance: a slow ramp that cuts a corner is no short cut.
+  const top = Math.max(...graph.lanes.map((l) => l.speed))
+  const drive = (c: ConnSeg) =>
+    ((c.path.length + c.to.path.length) * top) / c.to.speed + WAIT_COST[c.control.kind]
   const plans: Network['plans'] = {}
   for (const [leg, ids] of Object.entries(graph.exits)) {
     const plan: (Plan | undefined)[] = new Array(segs.length).fill(undefined)
@@ -152,7 +159,7 @@ export function buildNetwork(graph: LaneGraph): Network {
       for (const l of lanes.values()) {
         for (const conn of l.out) {
           const next = plan[conn.to.i]
-          if (next && better(l, { do: 'take', conn, cost: next.cost + conn.path.length + conn.to.path.length })) changed = true
+          if (next && better(l, { do: 'take', conn, cost: next.cost + drive(conn) })) changed = true
         }
         for (const link of l.sides) {
           const next = plan[link.lane.i]

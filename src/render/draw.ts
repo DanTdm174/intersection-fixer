@@ -84,8 +84,8 @@ function hull(pts: Vec[]): Vec[] {
 }
 
 /** Fits the junction area, not the full length of every approach. */
-export function fitView(net: Network, w: number, h: number): View {
-  const pts = [...net.conns.values()].flatMap((c) => c.path.pts)
+export function fitView(nets: Network[], w: number, h: number): View {
+  const pts = nets.flatMap((net) => [...net.conns.values()].flatMap((c) => c.path.pts))
   const xs = pts.map((p) => p.x)
   const ys = pts.map((p) => p.y)
   const [x0, x1, y0, y1] = [Math.min(...xs), Math.max(...xs), Math.min(...ys), Math.max(...ys)]
@@ -93,7 +93,7 @@ export function fitView(net: Network, w: number, h: number): View {
   return { x: (x0 + x1) / 2, y: (y0 + y1) / 2, scale: Math.min(w / (x1 - x0 + 2 * pad), h / (y1 - y0 + 2 * pad)) }
 }
 
-export interface DrawOptions { conflicts: boolean; highlight?: string[]; blend: number; before: Map<number, Body>; after: Map<number, Body> }
+export interface DrawOptions { conflicts: boolean; titled?: boolean; highlight?: string[]; blend: number; before: Map<number, Body>; after: Map<number, Body> }
 
 export function draw(ctx: CanvasRenderingContext2D, scene: Scene, sim: Sim, view: View, w: number, h: number, dpr: number, o: DrawOptions) {
   const { net } = scene
@@ -134,6 +134,16 @@ export function draw(ctx: CanvasRenderingContext2D, scene: Scene, sim: Sim, view
     }
     for (const r of runs) stroke(r.pts, 3.8, road)
     for (const c of conns) stroke(c.path.pts, 3.8, road)
+    if (n === 0) for (const { at, r } of net.graph.islands ?? []) {
+      ctx.beginPath()
+      ctx.arc(at.x, at.y, r, 0, 7)
+      ctx.fillStyle = '#b9c8a8'
+      ctx.fill()
+      ctx.setLineDash([])
+      ctx.lineWidth = 0.35
+      ctx.strokeStyle = COLORS.edge
+      ctx.stroke()
+    }
     for (const r of runs) if (o.highlight?.includes(r.lane.id)) stroke(r.pts, 3.5, '#8a7328')
     for (const r of runs) markings(ctx, net, r, stroke)
     for (const r of runs) if (r.to === r.lane.path.length) control(ctx, sim, r.lane)
@@ -156,7 +166,7 @@ export function draw(ctx: CanvasRenderingContext2D, scene: Scene, sim: Sim, view
       ctx.stroke()
     }
   }
-  labels(ctx, net, view, w, h, dpr)
+  labels(ctx, net, view, w, h, dpr, o.titled ? 34 : 0)
 }
 
 function offset(l: LaneSeg, d: number, from = 0, to = l.path.length): Vec[] {
@@ -267,7 +277,7 @@ function car(ctx: CanvasRenderingContext2D, b: Body, a: Body | undefined, f: num
   ctx.restore()
 }
 
-function labels(ctx: CanvasRenderingContext2D, net: Network, view: View, w: number, h: number, dpr: number) {
+function labels(ctx: CanvasRenderingContext2D, net: Network, view: View, w: number, h: number, dpr: number, top: number) {
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
   ctx.font = '600 13px "Overpass Variable", sans-serif'
   ctx.textAlign = 'center'
@@ -283,7 +293,7 @@ function labels(ctx: CanvasRenderingContext2D, net: Network, view: View, w: numb
       const out = 4 + (Math.abs(Math.sin(p.h)) * half + 13) / view.scale
       const x = w / 2 + (p.x + Math.sin(p.h) * out - view.x) * view.scale
       const y = h / 2 - (p.y - Math.cos(p.h) * out - view.y) * view.scale
-      if (x < half + M || x > w - half - M || y < M + 12 || y > h - M - 12) continue
+      if (x < half + M || x > w - half - M || y < M + 12 + top || y > h - M - 12) continue
       if (x + half > w - 160 && y > h - 72) continue // zoom buttons
       if (placed.some(([px, py, ph]) => Math.abs(px - x) < ph + half + 4 && Math.abs(py - y) < 28)) continue
       placed.push([x, y, half])

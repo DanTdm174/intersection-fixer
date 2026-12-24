@@ -480,7 +480,11 @@ export class Sim {
           if (room < -0.5) this.faults.push(`${this.time.toFixed(1)} s: ${v.id} is inside a conflict held by ${c.veh.id}`)
           cap = Math.min(cap, speedToStop(v.v, room - 0.3))
           const ttc = room / v.v
-          if (ttc < NEAR_MISS_TTC && theirs + c.veh.v * ttc > x.theirs[0] && theirs - c.veh.length + c.veh.v * ttc < x.theirs[1]) {
+          // Where paths merge, the car ahead is being followed: what counts is the gap and how fast it closes.
+          const gap = mine.start + mine.conn.path.length - v.odo - (x.other.path.length - theirs) - c.veh.length
+          const follows = x.other.to === mine.conn.to && gap > 0
+          if (follows) this.checkTtc(v, c.veh, gap, v.v - c.veh.v)
+          else if (ttc < NEAR_MISS_TTC && theirs + c.veh.v * ttc > x.theirs[0] && theirs - c.veh.length + c.veh.v * ttc < x.theirs[1]) {
             this.addNear(v, c.veh)
           }
         }
@@ -613,7 +617,8 @@ export class Sim {
   private move() {
     const stay: Vehicle[] = []
     for (const v of this.vehicles) {
-      const free = this.limit(v, v.seg)
+      // Slowing for a tight turn is delay too, so designs with sharp curves gain nothing.
+      const free = (v.seg.kind === 'conn' ? v.seg.from : v.seg).desired * v.driver.speedFactor
       v.v = Math.max(0, v.v + v.a * DT)
       const dx = v.v * DT
       v.s += dx

@@ -419,6 +419,8 @@ export function assignTurns(road: SiteRoad, dests: SiteRoad[], marks: string[][]
     else {
       for (const o of order) {
         const best = [...used].sort((a, b) => Math.abs(o.deg - TOKENS[a]) - Math.abs(o.deg - TOKENS[b]))[0]
+        // `||slight_right` marks an exit-only lane: the arrow belongs to the exit, not to the road ahead.
+        if (best && marks.some((m) => !m.length) && order.some((p) => p !== o && Math.abs(p.deg - TOKENS[best]) < Math.abs(o.deg - TOKENS[best]) - 2)) continue
         if (best && Math.abs(o.deg - TOKENS[best]) < 65) pick.set(o.d.id, best)
         else if (marks.every((m) => m.length)) notes.push(`${road.name}: lane markings do not allow the turn to ${o.d.name}.`)
       }

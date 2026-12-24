@@ -12,6 +12,8 @@ export interface Lane {
   /** Level at each point, for roads that cross a bridge part-way along. Overrides `level`. */
   levels?: number[]
   speed: number // m/s
+  /** Speed drivers would keep if the junction were not there. Delay is measured against it. */
+  desired?: number
   width: number
   /** Neighbour in the same direction that a driver may change into. */
   left?: string
@@ -53,6 +55,8 @@ export interface LaneGraph {
   /** Leg name -> lanes where traffic appears / disappears. */
   entries: Record<string, string[]>
   exits: Record<string, string[]>
+  /** Raised central islands, for drawing only. */
+  islands?: { at: Vec; r: number }[]
 }
 
 export type Light = 'green' | 'permissive' | 'yellow' | 'red'

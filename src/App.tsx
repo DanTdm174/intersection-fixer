@@ -7,13 +7,17 @@ import { projection, type OsmData } from './osm/roads'
 import { inUS, type Place } from './osm/search'
 import { suggestBoundary, type Boundary } from './osm/site'
 import { COLORS } from './render/draw'
-import { SimCanvas } from './render/SimCanvas'
+import { landOf } from './redesign'
+import { scaleTurns } from './redesign/layout'
+import { SimCanvas, type Pane } from './render/SimCanvas'
 import { samples, type Sample } from './samples'
 import { makeArrivals } from './sim/demand'
 import { Sim, type Metrics } from './sim/sim'
 import { sites } from './sites'
 import { JunctionEditor, Tag, junctionLabel } from './ui/Editor'
+import { Redesigns } from './ui/Redesigns'
 import { SearchBox } from './ui/SearchBox'
+import { useRedesigns } from './ui/useRedesigns'
 
 /** Built for hosts that block outside requests: saved places only, no map. */
 const OFFLINE = import.meta.env.VITE_OFFLINE === '1'
@@ -42,11 +46,13 @@ export function App() {
 
   const [seed, setSeed] = useState(1)
   const [demand, setDemand] = useState(100)
+  const [turning, setTurning] = useState(100)
+  const [shown, setShown] = useState<string>()
   const [run, setRun] = useState(0)
   const [playing, setPlaying] = useState(!calm)
   const [speed, setSpeed] = useState(4)
   const [conflicts, setConflicts] = useState(false)
-  const [metrics, setMetrics] = useState<Metrics>()
+  const [metrics, setMetrics] = useState<Metrics[]>([])
 
   const test = sites.find((s) => s.id === testId)
   const built = useMemo<{ site?: BuiltSite; error?: string }>(() => {
@@ -59,10 +65,28 @@ export function App() {
   }, [area, edits])
   const { site } = built
   const net = useMemo(() => (test ? buildNetwork(test.graph) : site?.net), [test, site])
-  const spec = test?.demand ?? site?.demand
-  // `run` restarts with the same inputs.
-  const sim = useMemo(() => (net && spec ? new Sim(net, makeArrivals(spec, seed, RUN, demand / 100)) : undefined), [net, spec, seed, demand, run])
-  const total = spec ? Object.values(spec.volumes).reduce((a, b) => a + b, 0) * (demand / 100) : 0
+  const base = test?.demand ?? site?.demand
+  const spec = useMemo(() => {
+    if (!base || !net) return undefined
+    const turned = scaleTurns(net, base, turning / 100)
+    return { ...turned, volumes: Object.fromEntries(Object.entries(turned.volumes).map(([leg, v]) => [leg, (v * demand) / 100])) }
+  }, [base, net, turning, demand])
+  const total = spec ? Object.values(spec.volumes).reduce((a, b) => a + b, 0) : 0
+
+  const land = useMemo(() => (area ? landOf(area.data) : undefined), [area?.data])
+  const context = useMemo(() => (net && spec ? { graph: net.graph, demand: spec, land } : undefined), [net, spec, land])
+  const { study, start, stop } = useRedesigns(context)
+  const design = study.designs.find((d) => d.id === shown)
+  const after = useMemo(() => design && buildNetwork(design.graph), [design])
+  const highlight = useMemo(() => (selected && site ? [...site.laneRoad].filter(([, r]) => r === selected).map(([l]) => l) : undefined), [selected, site])
+  // Both layouts get the same arrivals. `run` restarts with the same inputs.
+  const panes = useMemo(() => {
+    if (!net || !spec) return undefined
+    const arrivals = makeArrivals(spec, seed, RUN)
+    const list: Pane[] = [{ id: 'before', label: after && 'Before', net, sim: new Sim(net, arrivals), highlight }]
+    if (after && design) list.push({ id: design.id, label: `After: ${design.name}`, net: after, sim: new Sim(after, arrivals) })
+    return list
+  }, [net, spec, seed, after, design, highlight, run])
   const trust = useMemo(() => site && confidence(site), [site])
   const title = useMemo(() => site && siteTitle(site.model), [site])
   const junction = site && (site.model.junctions.find((j) => j.id === junctionId)
@@ -120,11 +144,12 @@ export function App() {
   }
 
   const stats = [
-    { label: 'Mean delay', value: metrics?.demanded ? metrics.meanDelay.toFixed(1) : '–', unit: 's per vehicle' },
-    { label: 'Throughput', value: metrics?.finished ? Math.round(metrics.throughput).toLocaleString('en-US') : '–', unit: 'vehicles per hour' },
-    { label: 'Near misses', value: metrics ? String(metrics.nearMisses) : '–', unit: 'under 1.5 s to collision' },
+    { label: 'Mean delay', value: (m: Metrics) => (m.demanded ? m.meanDelay.toFixed(1) : '–'), unit: 's per vehicle' },
+    { label: 'Throughput', value: (m: Metrics) => (m.finished ? Math.round(m.throughput).toLocaleString('en-US') : '–'), unit: 'vehicles per hour' },
+    { label: 'Near misses', value: (m: Metrics) => String(m.nearMisses), unit: 'under 1.5 s to collision' },
   ]
-  const showSim = !!sim && !!net && (tab === 'sim' || !!test)
+  const time = metrics[0]?.time ?? 0
+  const showSim = !!panes && (tab === 'sim' || !!test)
 
   return (
     <div className="flex min-h-dvh flex-col bg-white text-ink lg:h-dvh lg:flex-row">
@@ -164,7 +189,38 @@ export function App() {
           </section>
         )}
 
-        {site && trust && area && (
+        {showSim && (
+          <Redesigns study={study} shown={design?.id} real={!test} onStart={() => { setShown(undefined); start() }} onStop={stop}
+            onShow={setShown} />
+        )}
+
+        {showSim && (
+          <section className="flex flex-col gap-4">
+            <h2 className="text-lg font-bold">Traffic</h2>
+            <label className="block text-sm">
+              <span className="flex items-center justify-between"><span className="font-semibold">Volume <Tag src="assumed" /></span><span className="tabular-nums">{Math.round(total).toLocaleString('en-US')} veh/h</span></span>
+              <input type="range" min={25} max={200} step={5} value={demand} onChange={(e) => setDemand(+e.target.value)} className="mt-2 w-full accent-sign" />
+              {site && <span className="text-ink/75">Guessed from road class and lanes. OpenStreetMap has no traffic counts.</span>}
+            </label>
+            <label className="block text-sm">
+              <span className="flex items-center justify-between"><span className="font-semibold">Turning traffic <Tag src="assumed" /></span><span className="tabular-nums">{turning}% of the guess</span></span>
+              <input type="range" min={0} max={300} step={10} value={turning} onChange={(e) => setTurning(+e.target.value)} className="mt-2 w-full accent-sign" />
+              {study.status !== 'idle' && <span className="text-ink/75">Changing volume or turning clears the comparison.</span>}
+            </label>
+            <div className="flex items-end justify-between gap-3">
+              <label className="text-sm">
+                <span className="mb-1 block font-semibold">Random seed</span>
+                <input type="number" min={0} max={9999} value={seed} onChange={(e) => setSeed(Math.max(0, Math.min(9999, Math.floor(+e.target.value) || 0)))} className={`h-10 w-24 rounded-md border border-ink/25 px-2 text-base tabular-nums ${focus}`} />
+              </label>
+              <label className="flex h-10 cursor-pointer items-center gap-2 text-sm">
+                <input type="checkbox" checked={conflicts} onChange={(e) => setConflicts(e.target.checked)} className="size-4 accent-sign" />
+                Show conflict points
+              </label>
+            </div>
+          </section>
+        )}
+
+        {site && trust && area && (OFFLINE || !showSim) && (
           <>
             <section>
               <p><strong className={`font-semibold ${{ High: 'text-sign', Medium: 'text-[#8a5a00]', Low: 'text-[#a3271c]' }[trust.level]}`}>{trust.level} confidence</strong> in this layout</p>
@@ -175,6 +231,7 @@ export function App() {
               <input type="range" min={15} max={MAX_R} step={5} value={area.boundary.r} onChange={(e) => setBoundary({ ...area.boundary, r: +e.target.value })} className="mt-2 w-full accent-sign" />
               {!OFFLINE && <span className="text-ink/75">Drag the green dot on the map to move it.</span>}
             </label>
+            {!OFFLINE && <button onClick={() => setTab('sim')} className={`h-11 rounded-md bg-sign px-4 font-semibold text-white hover:bg-sign-dark ${focus}`}>Simulate and redesign</button>}
             {junction && (
               <section className="flex flex-col gap-3">
                 <div className="flex items-baseline justify-between">
@@ -192,27 +249,6 @@ export function App() {
               </section>
             )}
           </>
-        )}
-
-        {sim && (
-          <section className="flex flex-col gap-4">
-            <h2 className="text-lg font-bold">Traffic</h2>
-            <label className="block text-sm">
-              <span className="flex items-center justify-between"><span className="font-semibold">Volume <Tag src="assumed" /></span><span className="tabular-nums">{Math.round(total).toLocaleString('en-US')} veh/h</span></span>
-              <input type="range" min={25} max={200} step={5} value={demand} onChange={(e) => setDemand(+e.target.value)} className="mt-2 w-full accent-sign" />
-              {site && <span className="text-ink/75">Guessed from road class and lanes. OpenStreetMap has no traffic counts.</span>}
-            </label>
-            <div className="flex items-end justify-between gap-3">
-              <label className="text-sm">
-                <span className="mb-1 block font-semibold">Random seed</span>
-                <input type="number" min={0} max={9999} value={seed} onChange={(e) => setSeed(Math.max(0, Math.min(9999, Math.floor(+e.target.value) || 0)))} className={`h-10 w-24 rounded-md border border-ink/25 px-2 text-base tabular-nums ${focus}`} />
-              </label>
-              <label className="flex h-10 cursor-pointer items-center gap-2 text-sm">
-                <input type="checkbox" checked={conflicts} onChange={(e) => setConflicts(e.target.checked)} className="size-4 accent-sign" />
-                Show conflict points
-              </label>
-            </div>
-          </section>
         )}
 
         <footer className="text-sm text-ink/75 lg:mt-auto">
@@ -242,8 +278,7 @@ export function App() {
           )}
           {showSim && (
             <div className="absolute inset-0">
-              <SimCanvas net={net} sim={sim} playing={playing} speed={speed} conflicts={conflicts} until={RUN} onMetrics={setMetrics}
-                viewKey={test?.id ?? `${area?.at}`} highlight={selected && site ? [...site.laneRoad].filter(([, r]) => r === selected).map(([l]) => l) : undefined} />
+              <SimCanvas panes={panes} playing={playing} speed={speed} conflicts={conflicts} until={RUN} onMetrics={setMetrics} viewKey={test?.id ?? `${area?.at}`} />
             </div>
           )}
           {OFFLINE && !showSim && <div className="grid h-full place-items-center bg-[#dfe4d8] p-6 text-center">Choose a place to see its layout and traffic.</div>}
@@ -251,21 +286,26 @@ export function App() {
         {showSim && (
           <div className="flex flex-wrap items-center gap-x-8 gap-y-3 border-t border-ink/15 px-4 py-3">
             <div className="flex items-center gap-2">
-              <button onClick={() => setPlaying(!playing)} disabled={(metrics?.time ?? 0) >= RUN - 0.05} className={`h-10 w-20 rounded-md bg-sign font-semibold text-white hover:bg-sign-dark disabled:opacity-50 ${focus}`}>{playing ? 'Pause' : 'Play'}</button>
+              <button onClick={() => setPlaying(!playing)} disabled={time >= RUN - 0.05} className={`h-10 w-20 rounded-md bg-sign font-semibold text-white hover:bg-sign-dark disabled:opacity-50 ${focus}`}>{playing ? 'Pause' : 'Play'}</button>
               <button onClick={() => setRun(run + 1)} className={`h-10 rounded-md border border-ink/25 px-3 hover:bg-black/4 ${focus}`}>Restart</button>
               <select aria-label="Playback speed" value={speed} onChange={(e) => setSpeed(+e.target.value)} className={`h-10 rounded-md border border-ink/25 bg-white px-2 ${focus}`}>
                 {[1, 2, 4, 8, 16].map((s) => <option key={s} value={s}>{s}×</option>)}
               </select>
-              <span className="w-14 text-right tabular-nums" aria-label="Simulated time">{clock(metrics?.time ?? 0)}</span>
+              <span className="w-14 text-right tabular-nums" aria-label="Simulated time">{clock(time)}</span>
             </div>
-            <dl className="flex flex-wrap gap-x-8 gap-y-2">
-              {stats.map((s) => (
-                <div key={s.label}>
-                  <dt className="text-sm text-ink/75">{s.label}</dt>
-                  <dd><span className="text-xl font-semibold tabular-nums">{s.value}</span> <span className="text-sm text-ink/75">{s.unit}</span></dd>
-                </div>
-              ))}
-            </dl>
+            <table className="text-left tabular-nums">
+              <caption className="sr-only">Results of the run on screen</caption>
+              <thead><tr className="text-sm text-ink/75">
+                {panes.length > 1 && <th className="pr-4 font-normal">This run</th>}
+                {stats.map((s) => <th key={s.label} scope="col" className="pr-6 font-normal">{s.label}<span className="hidden xl:inline">, {s.unit}</span></th>)}
+              </tr></thead>
+              <tbody>{panes.map((p, i) => (
+                <tr key={p.id}>
+                  {panes.length > 1 && <th scope="row" className="pr-4 text-sm font-semibold">{i ? 'After' : 'Before'}</th>}
+                  {stats.map((s) => <td key={s.label} className={`font-semibold ${panes.length > 1 ? 'text-base' : 'text-xl'}`}>{metrics[i] ? s.value(metrics[i]) : '–'}</td>)}
+                </tr>
+              ))}</tbody>
+            </table>
             <ul className="flex flex-wrap gap-x-4 gap-y-1.5 text-sm">
               {[[COLORS.moving, 'Moving'], [COLORS.slow, 'Under 11 mph'], [COLORS.stopped, 'Stopped'], ...(conflicts ? [['#ff5fa2', 'Crossing'], ['#8fd3ff', 'Merging']] : [])].map(([color, name]) => (
                 <li key={name} className="flex items-center gap-1.5"><span className="h-3 w-5 rounded-sm border border-ink/40" style={{ background: color }} />{name}</li>

@@ -7,6 +7,7 @@ export interface OsmElement {
   lat?: number
   lon?: number
   nodes?: number[]
+  geometry?: { lat: number; lon: number }[]
   tags?: Record<string, string>
   members?: { type: string; ref: number; role: string }[]
 }
@@ -15,6 +16,8 @@ export interface OsmData {
   elements: OsmElement[]
   /** Date the data was downloaded, YYYY-MM-DD. */
   fetched?: string
+  /** Where building outlines were downloaded too. Beyond that, whether something fits is unknown. */
+  buildings?: { at: [number, number]; r: number }
 }
 
 export const CLASSES = [

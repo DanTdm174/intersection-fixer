@@ -1,11 +1,29 @@
-import { Path, curve, rad, wrap, type Pose, type Vec } from './geometry'
+import { Path, curve, dist, rad, wrap, type Pose, type Vec } from './geometry'
 import { CLEARANCE, LEVEL_GAP } from './conflicts'
 import { levels } from './network'
 import type { Connector, ControlRule, Lane, LaneGraph, Phase } from './graph'
 
 export const LANE_WIDTH = 3.6
-const LATERAL_ACCEL = 2.6 // m/s2, comfortable cornering
+export const LATERAL_ACCEL = 2.6 // m/s2, comfortable cornering
 export const mph = (v: number) => v * 0.44704
+
+/** Path, level and comfortable speed of a turn from the end of one lane to the start of another. */
+export function connectPath(a: Lane, b: Lane): Pick<Connector, 'pts' | 'level' | 'speed'> {
+  const pa = new Path(a.pts)
+  const [p, q] = [pa.at(pa.length), new Path(b.pts).at(0)]
+  const pts = curve(p, q)
+  // Straight on, a small step sideways is where lane counts change, and a kink is where a mapped line
+  // turns at a point. Real roads spread both out, so neither slows drivers like a true corner.
+  const turn = wrap(q.h - p.h)
+  const h = p.h + turn / 2
+  const aside = Math.abs(-Math.sin(h) * (q.x - p.x) + Math.cos(h) * (q.y - p.y))
+  const over = Math.max(dist(p, q), 3 * Math.min(a.speed, b.speed)) // three seconds of travel
+  const radius = Math.abs(turn) < 0.6 && aside < LANE_WIDTH * 1.5
+    ? 1 / Math.max(1e-4, Math.abs(turn) / over + (4 * aside) / over ** 2)
+    : new Path(pts).minRadius()
+  const bend = Math.sqrt(LATERAL_ACCEL * radius)
+  return { pts, level: a.level[1], speed: Math.min(a.speed, b.speed, bend) }
+}
 
 /** Adds lanes and connectors by id; connector paths and turning speeds follow from the lanes. */
 export class GraphBuilder {
@@ -28,12 +46,7 @@ export class GraphBuilder {
   connect(from: string, to: string, control: ControlRule): Connector {
     const a = this.find(from)
     const b = this.find(to)
-    const pa = new Path(a.pts)
-    const start = pa.at(pa.length)
-    const end = new Path(b.pts).at(0)
-    const pts = curve(start, end)
-    const speed = Math.min(a.speed, b.speed, Math.sqrt(LATERAL_ACCEL * new Path(pts).minRadius()))
-    const c: Connector = { id: `${from}>${to}`, from, to, pts, level: a.level[1], speed, control }
+    const c: Connector = { id: `${from}>${to}`, from, to, ...connectPath(a, b), control }
     this.graph.connectors.push(c)
     return c
   }
@@ -71,6 +84,24 @@ export function strayOverlaps(g: LaneGraph): [string, string][] {
     }
   }
   return out
+}
+
+/** Part of a polyline between two distances, keeping the level of each stretch. */
+export function cut(pts: Vec[], z: number[], from: number, to: number): { pts: Vec[]; z: number[] } {
+  const path = new Path(pts)
+  const lv = levels({ level: [0, 0], levels: z }, path)
+  const out: Vec[] = [path.at(from)]
+  const zs = [lv(from)]
+  path.cum.forEach((s, i) => {
+    if (s > from + 0.05 && s < to - 0.05) {
+      out.push(pts[i])
+      zs.push(z[i])
+    }
+  })
+  const { x, y } = path.at(to)
+  out.push({ x, y })
+  zs.push(lv(Math.max(from, to - 0.01)))
+  return { pts: out.map(({ x, y }) => ({ x, y })), z: zs }
 }
 
 export interface ApproachLane {

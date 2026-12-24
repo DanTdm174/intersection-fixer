@@ -1,7 +1,8 @@
-import { GraphBuilder, LANE_WIDTH as W } from '../core/build'
-import { CLEARANCE, LEVEL_GAP, findConflicts } from '../core/conflicts'
+import { GraphBuilder, LANE_WIDTH as W, cut } from '../core/build'
+import { CLEARANCE, LEVEL_GAP } from '../core/conflicts'
 import { Path, dist, rad, wrap, type Vec } from '../core/geometry'
-import type { ControlRule, LaneGraph, Phase } from '../core/graph'
+import type { ControlRule, LaneGraph } from '../core/graph'
+import { assumePhases } from '../core/phases'
 import { buildNetwork, levels, reachable, type Network } from '../core/network'
 import type { DemandSpec } from '../sim/demand'
 import type { OsmData } from './roads'
@@ -36,24 +37,6 @@ function offsetLine(pts: Vec[], right: number): Vec[] {
     const bend = wrap(v - u) / 2
     return shiftPoint({ ...p, h: u + bend }, right / Math.max(0.6, Math.cos(bend)))
   })
-}
-
-/** Part of a polyline between two distances, keeping the level of each stretch. */
-function cut(pts: Vec[], z: number[], from: number, to: number): { pts: Vec[]; z: number[] } {
-  const path = new Path(pts)
-  const lv = levels({ level: [0, 0], levels: z }, path)
-  const out: Vec[] = [path.at(from)]
-  const zs = [lv(from)]
-  path.cum.forEach((s, i) => {
-    if (s > from + 0.05 && s < to - 0.05) {
-      out.push(pts[i])
-      zs.push(z[i])
-    }
-  })
-  const { x, y } = path.at(to)
-  out.push({ x, y })
-  zs.push(lv(Math.max(from, to - 0.01)))
-  return { pts: out.map(({ x, y }) => ({ x, y })), z: zs }
 }
 
 interface Laid { road: SiteRoad; path: Path; z: (s: number) => number; right: number[]; accelRight?: number }
@@ -127,8 +110,12 @@ function attempt(model: SiteModel): Attempt {
       for (let b = a + 1; b < ends.length; b++) {
         const [ka, kb] = [ends[a], ends[b]].map((e) => key(e.l.road.id, e.end))
         const hits: [number, number][] = []
+        // A ramp with a lane of its own to join must come alongside the freeway, not lean into it.
+        const joins = ends[a].end === 'end' && ends[b].end === 'end' && isLink(ends[a].l.road.cls) !== isLink(ends[b].l.road.cls)
+          && j.out.some((id) => model.roads.get(id)!.accel)
+        const clear = joins ? W + 0.1 : CLEARANCE
         for (const p of samples[a]) for (const q of samples[b]) {
-          if (Math.abs(p.x - q.x) < CLEARANCE && Math.abs(p.y - q.y) < CLEARANCE && dist(p, q) < CLEARANCE && Math.abs(p.z - q.z) < LEVEL_GAP) hits.push([p.t, q.t])
+          if (Math.abs(p.x - q.x) < clear && Math.abs(p.y - q.y) < clear && dist(p, q) < clear && Math.abs(p.z - q.z) < LEVEL_GAP) hits.push([p.t, q.t])
         }
         // Smallest equal step back that clears every hit on one side or the other.
         const [ta, tb] = [trims.get(ka)!, trims.get(kb)!]
@@ -237,12 +224,15 @@ function attempt(model: SiteModel): Attempt {
           if (Math.abs(turn) <= rad(35)) {
             // Straight on: line lanes up with whichever exit lanes are nearest sideways.
             let best = Infinity
+            // Where roads merge, sideways is measured from the road they join; ramps come in at an angle.
+            const merges = j.in.filter((i) => laid.get(i)!.road.lanes.some((l) => l.to.includes(to))).length > 1
             for (let o = 0; o <= Math.max(0, outs.length - using.length); o++) {
               const miss = using.reduce((t, lane, k) => {
                 const p = lanePts.get(names.get(from)![lane])!
                 const e = p.at(p.length)
                 const s = lanePts.get(outs[Math.min(outs.length - 1, o + k)])!.at(0)
-                return t + Math.abs(-Math.sin(e.h) * (s.x - e.x) + Math.cos(e.h) * (s.y - e.y))
+                const h = merges ? s.h : e.h
+                return t + Math.abs(-Math.sin(h) * (s.x - e.x) + Math.cos(h) * (s.y - e.y))
               }, 0)
               if (miss < best - 0.01) [best, first] = [miss, o]
             }
@@ -256,6 +246,20 @@ function attempt(model: SiteModel): Attempt {
           })
         }
       }
+    }
+
+    // Ramps swing in beside the outer lane, never into it.
+    for (const c of b.graph.connectors) {
+      if (![...accels.values()].includes(c.to)) continue
+      const outer = b.graph.lanes.find((l) => l.id === c.to)!.left
+      const main = b.graph.connectors.find((q) => q.to === outer && !isLink(model.roads.get(laneRoad.get(q.from)!)!.cls))
+      if (!main) continue
+      const line = new Path(main.pts)
+      c.pts = c.pts.map((p, i) => {
+        const at = line.at(line.project(p).s)
+        const right = (p.x - at.x) * Math.sin(at.h) - (p.y - at.y) * Math.cos(at.h)
+        return i === 0 || i === c.pts.length - 1 || right > W || right < -W ? p : shiftPoint(at, W)
+      })
     }
 
     // Turning paths must stay clear of lanes they do not belong to.
@@ -293,72 +297,20 @@ function attempt(model: SiteModel): Attempt {
   }
 }
 
-/**
- * OpenStreetMap has no signal timing, so phases are assumed: opposite approaches run together,
- * marked left-turn lanes get an arrow first, and other left turns yield.
- */
+/** OpenStreetMap has no signal timing, so phases are assumed. */
 function addSignal(g: LaneGraph, model: SiteModel, j: SiteJunction, laneRoad: Map<string, string>) {
-  const inbound = new Set(j.in)
-  const conns = g.connectors.filter((c) => inbound.has(laneRoad.get(c.from)!))
-  const info = new Map(conns.map((c) => {
-    const from = model.roads.get(laneRoad.get(c.from)!)!
-    return [c.id, { from: from.id, lane: c.from, turn: turnAngle(from, model.roads.get(laneRoad.get(c.to)!)!) }]
-  }))
-  const clash = new Set<string>()
-  for (const k of findConflicts(conns.map((c) => ({ id: c.id, path: new Path(c.pts), from: c.from, to: c.to, level: c.level })))) {
-    if (k.kind !== 'diverge') clash.add(`${k.a}|${k.b}`).add(`${k.b}|${k.a}`)
-  }
-  const heads = new Map(j.in.map((id) => {
-    const p = model.roads.get(id)!.pts
-    const path = new Path(p)
-    return [id, path.at(Math.max(0, path.length - 10)).h]
-  }))
-  const left = [...j.in]
-  const groups: string[][] = []
-  while (left.length) {
-    const a = left.shift()!
-    // Approaches on the same heading (such as a slip lane) or facing each other share a phase.
-    const same = left.filter((b) => Math.abs(wrap(heads.get(b)! - heads.get(a)!)) < rad(20))
-    const facing = left.filter((b) => Math.abs(Math.abs(wrap(heads.get(b)! - heads.get(a)!)) - Math.PI) < rad(35))
-    const group = [a, ...same, ...facing]
-    for (const b of group.slice(1)) left.splice(left.indexOf(b), 1)
-    groups.push(group)
-  }
-  const fast = Math.max(...j.in.map((id) => model.roads.get(id)!.speed.v))
-  const change = { yellow: Math.min(5, Math.max(3.5, Math.round((fast / 5 + 1.2) * 2) / 2)), allRed: 2 }
-  const phases: Phase[] = []
-  const lanesOf = (road: string) => model.roads.get(road)!.lanes.length
-  const split = (ids: string[]): { go: string[]; permissive: string[] } | undefined => {
-    // Higher turn angle yields. Two straight movements that cross cannot share a phase at all.
-    const permissive = new Set<string>()
-    const sharp = (id: string) => Math.abs(info.get(id)!.turn) + (info.get(id)!.turn > 0 ? 0.3 : 0)
-    for (const a of ids) for (const b of ids) {
-      // Neighbouring lanes of one approach sort themselves out first come, first served.
-      if (a >= b || info.get(a)!.from === info.get(b)!.from || !clash.has(`${a}|${b}`) || permissive.has(a) || permissive.has(b)) continue
-      if (sharp(a) < rad(38) && sharp(b) < rad(38)) return undefined
-      permissive.add(sharp(a) >= sharp(b) ? a : b)
-    }
-    return { go: ids.filter((i) => !permissive.has(i)), permissive: [...permissive] }
-  }
-  for (const group of groups) {
-    const ids = (roads: string[]) => conns.filter((c) => roads.includes(info.get(c.id)!.from)).map((c) => c.id)
-    const add = (roads: string[]) => {
-      const all = ids(roads)
-      if (!all.length) return true
-      const s = split(all)
-      if (!s) return false
-      const arrows = s.permissive.filter((id) => {
-        const { lane, turn } = info.get(id)!
-        return turn > rad(35) && conns.filter((c) => c.from === lane).every((c) => info.get(c.id)!.turn > rad(35))
-      })
-      const apart = arrows.every((a) => arrows.every((b) => !clash.has(`${a}|${b}`)))
-      if (arrows.length && apart) phases.push({ go: arrows, green: 10, ...change })
-      const width = Math.max(...roads.map(lanesOf))
-      phases.push({ go: s.go, permissive: s.permissive, green: Math.min(34, 12 + 7 * width), ...change })
-      return true
-    }
-    if (!add(group)) for (const road of group) add([road])
-  }
+  const road = (lane: string) => model.roads.get(laneRoad.get(lane)!)!
+  const conns = g.connectors.filter((c) => j.in.includes(laneRoad.get(c.from)!))
+  const phases = assumePhases(conns, {
+    road: (lane) => laneRoad.get(lane)!,
+    turn: (c) => turnAngle(road(c.from), road(c.to)),
+    heading: (id) => {
+      const path = new Path(model.roads.get(id)!.pts)
+      return path.at(Math.max(0, path.length - 10)).h
+    },
+    lanes: (id) => model.roads.get(id)!.lanes.length,
+    speed: Math.max(...j.in.map((id) => model.roads.get(id)!.speed.v)),
+  })
   if (phases.length) g.signals.push({ id: j.id, phases, offset: 0 })
 }
 

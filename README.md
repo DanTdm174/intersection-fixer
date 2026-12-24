@@ -2,8 +2,8 @@
 
 Simulated concept, not engineering advice.
 
-Pick a US junction on the map, check the layout read from OpenStreetMap, and watch simulated traffic.
-Phase 2 of 5. Redesigns come next.
+Pick a US junction on the map, check the layout read from OpenStreetMap, find redesigns that fit, and
+watch traffic before and after. Phase 3 of 5. More redesigns come next.
 
 ```bash
 npm install
@@ -17,7 +17,8 @@ npm run build    # static site in dist/
 - `src/core`: lanes, connectors, conflict points from path geometry, signals, routes
 - `src/sim`: pure TypeScript simulator (IDM, MOBIL, gap acceptance), fixed 0.1 s steps
 - `src/osm`: Overpass download and saved copies, search, roads to lane graph, corrections, confidence
-- `src/ui`: map, search and layout editor
+- `src/redesign`: redesigns as lane graph changes, signal timing by formula, fit checks
+- `src/ui`: map, search, layout editor, comparison on background workers
 - `src/samples`: real places saved from OpenStreetMap, used in the app and the tests
 - `src/sites`: made-up test sites
 - `src/render`: canvas drawing; reads the simulator and never changes its rules
@@ -31,6 +32,22 @@ npm run build    # static site in dist/
 
 OpenStreetMap has no traffic counts or signal timing, so volumes, turning shares and timing are always assumed.
 
+## Redesigns
+
+Each redesign takes any lane graph and returns a new one, or the reason it does not work there.
+
+- **Retime the signal**: green times from the Highway Capacity Manual delay formula, for the volumes on screen. It never tries the simulator, so it is not tuned on the runs that judge it.
+- **Add left-turn lanes**: where left turns share a lane, the approach is long enough and the wider road clears its neighbours.
+- **Ban some left turns**: only where every driver still has a way round inside the site.
+- **Roundabout**, one or two lanes: any number and angle of legs, if they are far enough apart and the circle fits.
+
+Fit is checked against mapped buildings within 160 m. Property lines, slopes and utilities are not in the
+data. Where no buildings are mapped, the app says the space was not checked.
+
+Every design gets 20 runs of 15 minutes after a 3-minute warm-up, on the same seeds, cars and drivers as the
+current layout. "Better" and "worse" need a change of at least 1 second per vehicle that is also outside the
+95% margin of the run-by-run differences. Delay counts time lost against the road's speed, including slowing for curves.
+
 ## How junctions work
 
 A car must claim its connector before it passes the stop line. It gets the claim if its control rule
@@ -41,6 +58,7 @@ always goes first, so cars cannot overlap and claims cannot wait on each other i
 
 - Cars only: no trucks, pedestrians or bikes. No right turn on red. Fixed-time signals.
 - IDM drivers avoid crashes by design, so near misses only compare designs. They do not predict crashes.
+- Today's signal timing is assumed, so gains over it are too.
 - Minor streets around an interchange are left out, and the app says which.
 - Turns that do not fit the mapped lanes are left out or marked, and listed with the confidence level.
 - The public Overpass servers are often busy. The app tries three of them, then says so.

@@ -7,6 +7,7 @@ const HOSTS = [
   'https://overpass.kumi.systems/api/interpreter',
 ]
 export const LOAD_RADIUS = 700 // m around the click
+const BUILDING_RADIUS = 160 // m, for checking whether a redesign fits
 const REUSE = 150 // a saved copy this close to the click covers it
 const KEEP_DAYS = 30
 const KEEP_MAX = 40
@@ -66,7 +67,8 @@ export function overpass(query: string, opts: { signal?: AbortSignal; onRetry?: 
 
 export const roadQuery = (lat: number, lon: number) =>
   `[out:json][timeout:25];way(around:${LOAD_RADIUS},${lat.toFixed(5)},${lon.toFixed(5)})[highway~"^(${CLASSES.join('|')})$"]->.w;` +
-  '.w out body qt;node(w.w);out body qt;relation(bw.w)[type=restriction];out body qt;'
+  '.w out body qt;node(w.w);out body qt;relation(bw.w)[type=restriction];out body qt;' +
+  `way(around:${BUILDING_RADIUS},${lat.toFixed(5)},${lon.toFixed(5)})[building];out tags geom qt;`
 
 // ---- saved copies, in the browser's IndexedDB; everything still works if that is unavailable
 
@@ -108,7 +110,7 @@ export async function loadRoads(lat: number, lon: number, opts: { signal?: Abort
   }
   const elements = await overpass(roadQuery(lat, lon), opts)
   const now = new Date()
-  const data: OsmData = { center: [lat, lon], elements, fetched: `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}` }
+  const data: OsmData = { center: [lat, lon], elements, buildings: { at: [lat, lon], r: BUILDING_RADIUS }, fetched: `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}` }
   if (elements.length) {
     const old = [...keys].sort((a, b) => ageDays(b) - ageDays(a))
     for (const k of old) if (ageDays(k) >= KEEP_DAYS || old.length - old.indexOf(k) >= KEEP_MAX) await store('readwrite', (s) => s.delete(k))
