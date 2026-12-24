@@ -108,6 +108,7 @@ export async function loadRoads(lat: number, lon: number, opts: { signal?: Abort
     const data = await store<OsmData>('readonly', (s) => s.get(saved))
     if (data) return data
   }
+  if (globalThis.navigator?.onLine === false) throw new Busy('You are offline. The saved places still work.')
   const elements = await overpass(roadQuery(lat, lon), opts)
   const now = new Date()
   const data: OsmData = { center: [lat, lon], elements, buildings: { at: [lat, lon], r: BUILDING_RADIUS }, fetched: `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}` }

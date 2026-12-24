@@ -81,7 +81,7 @@ test('comparisons use identical traffic and repeat exactly', () => {
 })
 
 test('a verdict needs a difference clear of the noise, and says when a design is worse', () => {
-  const runs = (d: number[]): RunResult[] => d.map((delay, i) => ({ seed: i + 1, delay, throughput: 0, near: 0 }))
+  const runs = (d: number[]): RunResult[] => d.map((delay, i) => ({ seed: i + 1, delay, throughput: 0, near: 0, clashes: 0, frozen: 0 }))
   const base = runs([20, 24, 22, 21, 23])
   expect(verdict(base, runs([30, 33, 32, 32, 33])).verdict).toBe('worse')
   expect(verdict(base, runs([12, 15, 13, 13, 14])).verdict).toBe('better')

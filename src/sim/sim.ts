@@ -1,5 +1,5 @@
 import { lightAt } from '../core/graph'
-import { wrap, type Box, type Pose } from '../core/geometry'
+import { boxesOverlap, wrap, type Box, type Pose } from '../core/geometry'
 import type { ConnSeg, LaneSeg, Link, Network, Seg } from '../core/network'
 import type { Arrival, Driver } from './demand'
 import {
@@ -157,16 +157,22 @@ export class Sim {
       let lead = 0
       let queue = 0
       for (const v of this.vehicles) {
-        const s = this.positionOn(v, lane)
+        // A car that has just left the lane may still have its tail in it.
+        const s = this.positionOn(v, lane) ?? (v.seg.kind === 'conn' && v.seg.from === lane ? lane.path.length + v.s : undefined)
         if (s === undefined) continue
-        queue++
+        if (s <= lane.path.length) queue++
         if (s - v.length - a.length < gap) {
           gap = s - v.length - a.length
           lead = v.v
         }
       }
       const limit = lane.speed * a.driver.speedFactor
-      const v = gap === Infinity ? limit : Math.min(limit, speedBehind(gap - a.driver.gap, lead), gap / a.driver.headway)
+      const v = Math.min(
+        limit,
+        gap === Infinity ? limit : Math.min(speedBehind(gap - a.driver.gap, lead), gap / a.driver.headway),
+        // On a short road, nobody appears going too fast to stop at its end.
+        plan.do === 'take' ? speedToStop(limit, lane.path.length - a.length - STOP_SHORT) : limit,
+      )
       if (gap < a.driver.gap + 1 || v < 0) continue
       const total = plan.cost + queue * 15
       if (!best || total < best.cost) best = { lane, cost: total, v }
@@ -253,7 +259,9 @@ export class Sim {
       const stopFrom = (b: number) => v.v * DT + (v.v * v.v) / (2 * b) <= room
       const arrives = travelTime(start - v.odo, v.v, 1, Math.max(v.v, 0.1))
       const makesIt = light === 'yellow' && arrives < left - 0.5
-      if (stopFrom(3) || (!makesIt && stopFrom(HARD_BRAKE))) {
+      // A queue can hold a car with its nose between the stopping point and the line. It stays put too.
+      const held = v.v * DT + (v.v * v.v) / (v.v < 0.5 ? 2 * HARD_BRAKE : 6) <= start - v.odo
+      if (held || stopFrom(3) || (!makesIt && stopFrom(HARD_BRAKE))) {
         for (const c of v.claims.splice(k)) this.drop(c)
       }
     }
@@ -302,6 +310,10 @@ export class Sim {
     const rank = this.mayFinish(conn, d) ? 2 : this.rank(conn)
     if (rank === 0) return false
     if (!this.firstInLine(v, conn)) return false
+    if (!this.loopHasRoom(v, conn)) {
+      v.exitFull = true
+      return false
+    }
 
     const { accel, speedFactor } = v.driver
     const laneSpeed = conn.from.speed * speedFactor
@@ -309,6 +321,7 @@ export class Sim {
     const lineSpeed = Math.min(conn.speed, Math.sqrt(v.v * v.v + 2 * accel * Math.max(0, d)))
     const into = (s: number) => toLine + travelTime(s, lineSpeed, accel, conn.speed)
     const isRoom = this.exitHasRoom(v, conn)
+    const letIn = this.isLetIn(v, conn)
 
     for (const x of conn.crossings) {
       // Whoever already holds a conflicting claim must be out of the way by the time I get there.
@@ -320,6 +333,8 @@ export class Sim {
         if (clear > into(x.mine[0])) return false
       }
       const theirRank = this.rank(x.other)
+      // Someone stuck at a sign for most of a minute is let in by drivers who can still slow down gently.
+      if (theirRank && theirRank < rank && this.approaching[x.other.i].some((o) => o.d < STOP_SHORT + 1 && !o.veh.exitFull && this.isLetIn(o.veh, x.other))) return false
       if (theirRank < rank) continue
       for (const o of this.approaching[x.other.i]) {
         if (o.veh === v || o.veh.exitFull || this.isBoxedIn(o.veh, x.other, rank)) continue
@@ -332,6 +347,7 @@ export class Sim {
           }
           continue
         }
+        if (letIn) continue
         // Gap acceptance: be gone, with a margin, before a priority vehicle arrives.
         const patience = Math.max(0.6, 1.8 - v.waiting / 40)
         const theirs = travelTime(o.d + x.theirs[0], o.veh.v, 1, x.other.from.speed * o.veh.driver.speedFactor)
@@ -358,7 +374,17 @@ export class Sim {
       const ahead = this.slots[seg.i].find((q) => q.veh !== v && q.s >= s)
       if (ahead) return ahead.veh.claims.some((c) => c.conn.from === conn.from) || (seg.kind === 'conn' && ahead.veh.seg !== seg)
       if (seg === conn.from) return true
-      if (seg.kind === 'conn') seg = seg.to
+      if (seg.kind === 'conn') {
+        // Someone with an earlier claim into the same lane will be in front of me there, so asks first.
+        const mine = v.claims.find((c) => c.conn === seg)
+        for (const list of this.incoming(seg.to)) {
+          for (const c of list) {
+            if (mine && c.veh !== v && c.order < mine.order && c.conn !== seg && c.veh.odo < c.start + c.conn.path.length
+              && !c.veh.claims.some((q) => q.conn.from === c.conn.to)) return false
+          }
+        }
+        seg = seg.to
+      }
       else {
         const p = this.plan(v, seg)
         if (p?.do !== 'take') return false
@@ -368,6 +394,22 @@ export class Sim {
   }
 
   /** Never enter a junction without somewhere to stop beyond it. */
+  /** For the last 15 s of every minute spent waiting at a sign. The limit keeps priority traffic moving if it does not help. */
+  private isLetIn = (v: Vehicle, conn: ConnSeg) => conn.control.kind !== 'signal' && v.v < 0.5 && v.waiting % 60 > 45
+
+  /** Nobody joins a loop if that could leave every part of it full, each car waiting for the next to move. */
+  private loopHasRoom(v: Vehicle, conn: ConnSeg): boolean {
+    const { loop } = conn.to
+    if (!loop || loop.includes(conn.from)) return true
+    const stays = (q: Vehicle, l: LaneSeg) => {
+      const p = this.plan(q, l)
+      return p?.do === 'take' ? loop.includes(p.conn.to) : p?.do === 'change'
+    }
+    if (!stays(v, conn.to)) return true
+    return loop.some((l) => l !== conn.to && !this.slots[l.i].some((q) => stays(q.veh, l))
+      && !this.incoming(l).some((list) => list.some((c) => c.veh !== v && c.start + c.conn.path.length > c.veh.odo && stays(c.veh, l))))
+  }
+
   private exitHasRoom(v: Vehicle, conn: ConnSeg): boolean {
     if (!conn.crossings.length) return true
     let room = Infinity
@@ -454,7 +496,9 @@ export class Sim {
         const p = this.plan(v, seg)
         if (!p || p.do === 'exit') break
         if (p.do === 'change') {
-          cap = Math.min(cap, speedToStop(v.v, this.changeBy(v, p.link) + d - seg.path.length))
+          // Halfway into this lane already: finish that change before waiting for the next one.
+          const by = v.change && seg === v.seg ? Math.max(this.changeBy(v, p.link), p.link.range[1] - CHANGE_MIN - 2) : this.changeBy(v, p.link)
+          cap = Math.min(cap, speedToStop(v.v, by + d - seg.path.length))
           break
         }
         next = p.conn
@@ -513,7 +557,7 @@ export class Sim {
     const [from, to] = link.range
     // Never before there is a lane alongside to move into.
     const first = from + v.length + 1.5
-    const wait = Math.max(first, to - CHANGE_MIN - 4 - (link.side === 'left' && to - from > 60 ? 10 : 0))
+    const wait = Math.max(first, to - CHANGE_MIN - 4 - (link.side === 'left' && to - from > 32 ? 10 : 0))
     const after = this.plan(v, link.lane)
     if (after?.do !== 'change') return wait
     // Leave room to finish this change before the next one is due.
@@ -542,7 +586,7 @@ export class Sim {
     if (v.s < range[0] || v.s > range[1]) return false
     const s = lane.path.project(from.path.at(v.s)).s
     const after = this.plan(v, lane)
-    const room = Math.min(range[1] - v.s - 2, lane.path.length - s - 2, after?.do === 'change' ? this.changeBy(v, after.link) - s : Infinity)
+    const room = Math.min(range[1] - v.s - 2, lane.path.length - s - 2, after?.do === 'change' ? after.link.range[1] - CHANGE_MIN - 2.5 - s : Infinity)
     const total = Math.max(CHANGE_MIN, Math.min(2.5 * v.v, room))
     if (total > room || total < v.v * 1.2 || s < v.length) return false
 
@@ -685,6 +729,19 @@ export class Sim {
   }
 
   /** Vehicle footprint and bridge level. */
+  /** Cars standing inside each other right now. Only possible where a layout's lanes themselves overlap. */
+  clashes(): [Vehicle, Vehicle][] {
+    const b = this.vehicles.map((v) => ({ v, ...this.body(v) }))
+    const out: [Vehicle, Vehicle][] = []
+    for (let i = 0; i < b.length; i++) {
+      for (let j = i + 1; j < b.length; j++) {
+        if (Math.abs(b[i].x - b[j].x) > 6 || Math.abs(b[i].y - b[j].y) > 6) continue
+        if (Math.abs(b[i].level - b[j].level) < 0.5 && boxesOverlap(b[i], b[j])) out.push([b[i].v, b[j].v])
+      }
+    }
+    return out
+  }
+
   body(v: Vehicle): Box & { level: number } {
     const f = this.poseAt(v, 0)
     const r = this.poseAt(v, v.length)

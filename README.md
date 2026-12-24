@@ -3,14 +3,18 @@
 Simulated concept, not engineering advice.
 
 Pick a US junction on the map, check the layout read from OpenStreetMap, find redesigns that fit, and
-watch traffic before and after. Phase 4 of 5. Next: 50 varied real sites and the failure rate.
+watch traffic before and after.
 
 ```bash
 npm install
 npm run dev      # local app
-npm test         # safety, flow, import and determinism checks
+npm test         # safety, flow, import and determinism checks, about a minute
+npm run test:sites  # the 100 real sites, several minutes
 npm run build    # static site in dist/
 ```
+
+After one visit the app opens without a connection, and the six saved places work in full. Only the map
+background, search and new places need the network.
 
 `VITE_OFFLINE=1 npm run build` makes a version with saved places only, for hosts that block outside requests.
 
@@ -60,7 +64,26 @@ current layout. "Better" and "worse" need a change of at least 1 second per vehi
 
 A car must claim its connector before it passes the stop line. It gets the claim if its control rule
 allows it, the gap is long enough and the exit has room. Where two paths conflict, the earlier claim
-always goes first, so cars cannot overlap and claims cannot wait on each other in a circle.
+always goes first. Nobody enters a full loop, and a driver stuck at a sign for most of a minute is let in.
+
+## How often it fails
+
+Tested on 100 real junctions picked by a random draw ([how, and full results](tests/fifty/README.md)):
+
+| | Fail |
+|---|---|
+| Signals, stop signs, existing roundabouts, five or more legs | 6 of 70 (9%) |
+| Freeway ramp junctions | 18 of 30 (60%) |
+
+A site fails if cars overlap, run a red light, freeze or never leave, in the current layout or in any redesign
+offered. The code was tuned on these sites, so expect new ones to do somewhat worse. The app checks for overlapping
+and frozen cars in every run. If it finds any, it says not to trust the numbers and does not rank that layout.
+
+## Deploy
+
+`dist/` is a plain static site and works from any host or subfolder. For GitHub Pages, set Settings > Pages >
+Source to "GitHub Actions", then start the Deploy workflow by hand. It never runs by itself, because the page is
+public even when the repository is private.
 
 ## Limits
 
@@ -71,9 +94,10 @@ always goes first, so cars cannot overlap and claims cannot wait on each other i
 - Today's signal timing is assumed, so gains over it are too.
 - Minor streets around an interchange are left out, and the app says which.
 - Turns that do not fit the mapped lanes are left out or marked, and listed with the confidence level.
+- Some right-turn slip lanes are folded into the main junction and wait for its signal.
 - The public Overpass servers are often busy. The app tries three of them, then says so.
 
 ## Data
 
 Map data © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright), available under the
-Open Database License. That includes the files in `src/samples`. Map tiles by [OpenFreeMap](https://openfreemap.org).
+Open Database License. That includes the files in `src/samples` and `tests/fifty`. Map tiles by [OpenFreeMap](https://openfreemap.org).

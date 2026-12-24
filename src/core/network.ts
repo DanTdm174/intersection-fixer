@@ -10,6 +10,8 @@ export interface Link {
   range: [number, number]
 }
 export interface LaneSeg {
+  /** The short closed loop this lane is part of, if traffic can circle back to it without ever giving way. */
+  loop?: LaneSeg[]
   kind: 'lane'
   i: number
   id: string
@@ -57,6 +59,9 @@ export interface Network {
 }
 
 const CHANGE_COST = 100
+/** Two cars cannot swap places on a road shorter than this, m, so drivers get into lane earlier if they can. */
+const SHORT = 45
+const SHORT_COST = 250
 /** Extra cost of a turn that may have to wait, in the same units as distance at full speed. */
 const WAIT_COST = { free: 0, yield: 40, stop: 120, signal: 120 }
 /** The tail of a car turning off is not clear until a little after its path is, m. */
@@ -154,6 +159,12 @@ export function buildNetwork(graph: LaneGraph): Network {
       plan[l.i] = p
       return true
     }
+    // Crossing several lanes takes road; where there is not enough, nobody plans to.
+    const fits = (link: Link, next: Plan) => {
+      let need = 0
+      for (let p: Plan | undefined = next; p?.do === 'change' && need < 200; p = plan[p.link.lane.i]) need += 16
+      return !need || link.range[1] - link.range[0] >= need + 24
+    }
     for (let changed = true; changed; ) {
       changed = false
       for (const l of lanes.values()) {
@@ -163,7 +174,7 @@ export function buildNetwork(graph: LaneGraph): Network {
         }
         for (const link of l.sides) {
           const next = plan[link.lane.i]
-          if (next && better(l, { do: 'change', link, cost: next.cost + CHANGE_COST })) changed = true
+          if (next && fits(link, next) && better(l, { do: 'change', link, cost: next.cost + CHANGE_COST + (link.range[1] - link.range[0] < SHORT ? SHORT_COST : 0) })) changed = true
         }
       }
     }
@@ -171,7 +182,26 @@ export function buildNetwork(graph: LaneGraph): Network {
   }
   const entries: Network['entries'] = {}
   for (const [leg, ids] of Object.entries(graph.entries)) entries[leg] = ids.map(lane)
+  for (const l of lanes.values()) l.loop = loopOf(l)
   return { graph, segs, lanes, conns, conflicts, plans, entries }
+}
+
+const LOOP = 400 // m
+
+function loopOf(start: LaneSeg): LaneSeg[] | undefined {
+  const seen = new Set([start])
+  const todo = [{ path: [start], length: start.path.length }]
+  for (let q = todo.shift(); q; q = todo.shift()) {
+    for (const c of q.path[q.path.length - 1].out) {
+      if (c.control.kind !== 'free') continue
+      if (c.to === start) return q.path
+      const length = q.length + c.path.length + c.to.path.length
+      if (length > LOOP || seen.has(c.to)) continue
+      seen.add(c.to)
+      todo.push({ path: [...q.path, c.to], length })
+    }
+  }
+  return undefined
 }
 
 /** Destinations a leg can actually reach. */

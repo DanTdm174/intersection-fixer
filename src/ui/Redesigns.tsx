@@ -1,6 +1,6 @@
 import type { Study } from './useRedesigns'
 import { BEFORE } from './useRedesigns'
-import { RUNS, summary, verdict, type RunResult } from '../sim/batch'
+import { RUNS, flaw, sound, summary, verdict, type RunResult } from '../sim/batch'
 
 const focus = 'focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sign'
 const secs = (v: number) => (v < 10 ? v.toFixed(1) : String(Math.round(v)))
@@ -25,9 +25,10 @@ export function Redesigns({ study, shown, onShow, onStart, onStop, real }: Props
   const delay = (r: RunResult[]) => summary(r.map((q) => q.delay))
   const rows: Row[] = designs.map((d) => ({ ...d, runs: runs[d.id] ?? [] }))
   const ready = status === 'done'
-  if (ready) rows.sort((a, b) => delay(a.runs).mean - delay(b.runs).mean)
+  const usable = sound(before)
+  if (ready) rows.sort((a, b) => Number(sound(b.runs)) - Number(sound(a.runs)) || delay(a.runs).mean - delay(b.runs).mean)
   const max = Math.max(1, ...[before, ...rows.map((r) => r.runs)].filter((r) => r.length).map((r) => delay(r).high))
-  const best = ready && rows.length ? verdict(before, rows[0].runs).verdict : undefined
+  const best = ready && rows.length && sound(rows[0].runs) ? verdict(before, rows[0].runs).verdict : undefined
 
   return (
     <section className="flex flex-col gap-3">
@@ -47,7 +48,10 @@ export function Redesigns({ study, shown, onShow, onStart, onStop, real }: Props
       )}
       <p className="sr-only" aria-live="polite">{ready ? 'Comparison finished.' : ''}</p>
       {ready && !rows.length && <p>No redesign was found for this site. The current layout is simulated as it is.</p>}
-      {ready && rows.length > 0 && best !== 'better' && <p className="font-semibold">None of these beats the current layout.</p>}
+      {!usable && (
+        <p className="rounded-md border-2 border-[#a3271c] p-3 text-sm"><strong className="font-semibold">Don’t trust these numbers.</strong> {flaw(before) === 'clash' ? 'The mapped lanes overlap here, so simulated cars pass through each other. Try a smaller boundary or check the lane counts.' : 'Simulated traffic locks up here, which real drivers would sort out. Try a smaller boundary or less traffic.'}</p>
+      )}
+      {ready && usable && rows.length > 0 && best !== 'better' && <p className="font-semibold">None of these beats the current layout.</p>}
 
       {(ready || rows.length > 0) && (
         <div>
@@ -55,7 +59,7 @@ export function Redesigns({ study, shown, onShow, onStart, onStop, real }: Props
           <ul className="flex flex-col gap-1">
             <li><Item name="Current layout" runs={before} max={max} on={!shown} onClick={() => onShow(undefined)} /></li>
             {rows.map((r) => (
-              <li key={r.id}><Item name={r.name} runs={r.runs} max={max} on={shown === r.id} onClick={() => onShow(r.id)} before={ready ? before : undefined} notes={r.notes} /></li>
+              <li key={r.id}><Item name={r.name} runs={r.runs} max={max} on={shown === r.id} onClick={() => onShow(r.id)} before={ready && usable ? before : undefined} notes={r.notes} /></li>
             ))}
           </ul>
         </div>
@@ -66,7 +70,7 @@ export function Redesigns({ study, shown, onShow, onStart, onStop, real }: Props
           <dl className="mt-1 flex flex-col gap-2">{refused.map((r) => <div key={r.id}><dt className="font-semibold">{r.name}</dt><dd className="text-ink/75">{r.why}</dd></div>)}</dl>
         </details>
       )}
-      {ready && real && rows.length > 0 && <p className="text-sm text-ink/75">Today’s volumes, turn shares and signal timing are assumed, so these gains are too.</p>}
+      {ready && real && usable && rows.length > 0 && <p className="text-sm text-ink/75">Today’s volumes, turn shares and signal timing are assumed, so these gains are too.</p>}
     </section>
   )
 }
@@ -75,7 +79,8 @@ function Item({ name, runs, max, on, onClick, before, notes }: { name: string; r
   const d = runs.length ? summary(runs.map((r) => r.delay)) : undefined
   const near = runs.length ? summary(runs.map((r) => r.near)) : undefined
   const flow = runs.length ? summary(runs.map((r) => r.throughput)) : undefined
-  const v = before && d ? verdict(before, runs) : undefined
+  const ok = sound(runs)
+  const v = before && d && ok ? verdict(before, runs) : undefined
   const old = before && summary(before.map((r) => r.delay)).mean
   const oldNear = before && summary(before.map((r) => r.near)).mean
   const pct = v && old ? Math.round((Math.abs(v.change) / old) * 100) : 0
@@ -98,6 +103,7 @@ function Item({ name, runs, max, on, onClick, before, notes }: { name: string; r
           {v.verdict === 'same' ? 'No clear difference in delay' : v.verdict === 'better' ? `Better: ${secs(-v.change)} s less delay (${pct}%)` : `Worse: ${secs(v.change)} s more delay (${pct}%)`}
         </span>
       )}
+      {before && !ok && <span className="block text-sm font-semibold text-[#a3271c]">Not ranked: {flaw(runs) === 'clash' ? 'simulated cars pass through each other' : 'simulated traffic locks up'} in this layout</span>}
       {near && flow && <span className="block text-sm text-ink/75 tabular-nums">{secs(d!.low)}–{secs(d!.high)} s range, {count(flow.mean)} vehicles/h, {count(near.mean)} near {Math.round(near.mean) === 1 ? 'miss' : 'misses'}</span>}
       {near && oldNear !== undefined && near.mean > oldNear * 1.5 + 3 && <span className="block text-sm font-semibold text-[#8a5a00]">More near misses than the current layout ({count(oldNear)})</span>}
       {on && notes?.map((n) => <span key={n} className="mt-1 block text-sm">{n}</span>)}

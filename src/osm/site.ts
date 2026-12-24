@@ -109,6 +109,8 @@ function walk(net: RoadNet, first: Arc, stops: Set<number>, max: number, dir: 1 
 
 const bigRoad = (cls: string) => cls === 'motorway' || cls === 'motorway_link'
 
+const BIG = 45 // decision points; more than one interchange has
+
 /** Starting boundary: the junction nearest the click, its whole ring if it is a roundabout, or its whole interchange. */
 export function suggestBoundary(data: OsmData, at: Vec): Boundary | undefined {
   const net = readRoads(data)
@@ -124,8 +126,10 @@ export function suggestBoundary(data: OsmData, at: Vec): Boundary | undefined {
   // Where a diverging diamond swaps sides, roads cross but nobody turns; look past it for the ramps.
   const swap = (id: number) => (net.in.get(id) ?? []).every((a) => net.next(a).length < 2) && (net.out.get(id) ?? []).every((a) => net.prev(a).length < 2)
   const nearRamp = (id: number) => swap(id) || touches(id, (a) => a.cls === 'motorway_link')
-  const inSite = new Set([first])
-  const todo = [first]
+  const start = first
+  const grow = (limit: number) => {
+  const inSite = new Set([start])
+  const todo = [start]
   while (todo.length) {
     const id = todo.pop()!
     const steps = [
@@ -139,17 +143,26 @@ export function suggestBoundary(data: OsmData, at: Vec): Boundary | undefined {
       const across = arcs.every((a) => !bigRoad(a.cls)) && length < 350 &&
         nearRamp(id) && nearRamp(end)
       const close = length < JOIN
-      if (!(ramp || ring || across || close) || dist(net.nodes.get(end)!, net.nodes.get(first)!) > 600) continue
-      if (close && !ramp && !ring && !across && dist(net.nodes.get(end)!, net.nodes.get(first)!) > 70) continue
+      if (!(ramp || ring || across || close) || dist(net.nodes.get(end)!, net.nodes.get(start)!) > limit) continue
+      if (close && !ramp && !ring && !across && dist(net.nodes.get(end)!, net.nodes.get(start)!) > 70) continue
       inSite.add(end)
       todo.push(end)
     }
   }
-  const pts = [...inSite].map((id) => net.nodes.get(id)!)
-  const xs = pts.map((p) => p.x)
-  const ys = pts.map((p) => p.y)
-  const c = { x: (Math.min(...xs) + Math.max(...xs)) / 2, y: (Math.min(...ys) + Math.max(...ys)) / 2 }
-  return { ...c, r: Math.max(30, Math.max(...pts.map((p) => dist(p, c))) + 12) }
+  return inSite
+  }
+  const circle = (limit: number): Boundary => {
+    const pts = [...grow(limit)].map((id) => net.nodes.get(id)!)
+    const xs = pts.map((p) => p.x)
+    const ys = pts.map((p) => p.y)
+    const c = { x: (Math.min(...xs) + Math.max(...xs)) / 2, y: (Math.min(...ys) + Math.max(...ys)) / 2 }
+    return { ...c, r: Math.max(30, Math.max(...pts.map((p) => dist(p, c))) + 12) }
+  }
+  const major = [...picks].filter((id) => touches(id, (a) => !['residential', 'unclassified', 'living_street'].includes(a.cls)))
+  // Along a city freeway one interchange runs into the next. Keep to the part around the click.
+  let best = circle(600)
+  for (const limit of [450, 330, 240]) if (major.filter((id) => dist(net.nodes.get(id)!, best) < best.r).length > BIG) best = circle(limit)
+  return best
 }
 
 const COMPASS = ['east', 'northeast', 'north', 'northwest', 'west', 'southwest', 'south', 'southeast']
@@ -420,14 +433,17 @@ export function assignTurns(road: SiteRoad, dests: SiteRoad[], marks: string[][]
       for (const o of order) {
         const best = [...used].sort((a, b) => Math.abs(o.deg - TOKENS[a]) - Math.abs(o.deg - TOKENS[b]))[0]
         // `||slight_right` marks an exit-only lane: the arrow belongs to the exit, not to the road ahead.
-        if (best && marks.some((m) => !m.length) && order.some((p) => p !== o && Math.abs(p.deg - TOKENS[best]) < Math.abs(o.deg - TOKENS[best]) - 2)) continue
-        if (best && Math.abs(o.deg - TOKENS[best]) < 65) pick.set(o.d.id, best)
+        // Close to the fork both can point the same way, so a ramp wins a near tie.
+        const off = (p: typeof o) => Math.abs(p.deg - TOKENS[best]) - (isLink(p.d.cls) ? 12 : 0)
+        if (best && marks.some((m) => !m.length) && order.some((p) => p !== o && off(p) < off(o) - 2)) continue
+        if (best && Math.abs(o.deg - TOKENS[best]) < (isLink(o.d.cls) && marks.some((m) => !m.length) ? 110 : 65)) pick.set(o.d.id, best)
         else if (marks.every((m) => m.length)) notes.push(`${road.name}: lane markings do not allow the turn to ${o.d.name}.`)
       }
     }
     marks.forEach((m, i) => (road.lanes[i].to = order.filter((o) => m.includes(pick.get(o.d.id) ?? '-')).map((o) => o.d.id)))
     // Unmarked lanes, and turns no marking covers when some lanes are unmarked, get the straightest option.
-    const straight = [...order].sort((a, b) => Math.abs(a.deg) - Math.abs(b.deg))[0]
+    const rest = order.filter((o) => !pick.has(o.d.id))
+    const straight = [...(rest.length && marks.some((m) => !m.length) ? rest : order)].sort((a, b) => Math.abs(a.deg) - Math.abs(b.deg))[0]
     for (const l of road.lanes) if (!l.to.length) l.to = [straight.d.id]
     if (!marks.every((m) => m.length)) {
       for (const o of order) {

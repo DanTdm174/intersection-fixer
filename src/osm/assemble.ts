@@ -75,6 +75,7 @@ function lay(roads: SiteRoad[]): Map<string, Laid> {
 }
 
 type End = 'start' | 'end'
+const WEAVE = 40 // m; on a road shorter than this, cars side by side cannot trade lanes
 interface Attempt { graph: LaneGraph; laneRoad: Map<string, string>; issues: string[]; join?: number[] }
 
 function attempt(model: SiteModel): Attempt {
@@ -246,6 +247,16 @@ function attempt(model: SiteModel): Attempt {
           })
         }
       }
+    }
+
+    // Traffic that has to swap sides cannot do it on a very short road, so its two ends act as one junction.
+    for (const l of laid.values()) {
+      const { road } = l
+      const [j, k] = [road.from, road.to].map((id) => model.junctions.find((q) => q.id === id))
+      if (!j || !k || j === k || road.ring || l.path.length > WEAVE || !names.has(road.id)) continue
+      const used = names.get(road.id)!.map((id, i) => ({ to: road.lanes[i].to, fed: b.graph.connectors.some((c) => c.to === id) })).filter((q) => q.fed)
+      const beyond = (p: string[], q: string[]) => p.some((d) => !q.includes(d))
+      if (used.some((p) => used.some((q) => beyond(p.to, q.to) && beyond(q.to, p.to)))) return { ...empty, join: [...j.nodes, ...k.nodes] }
     }
 
     // Ramps swing in beside the outer lane, never into it.

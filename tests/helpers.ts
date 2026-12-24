@@ -1,6 +1,5 @@
 import { expect, test } from 'vitest'
 import { lightAt } from '../src/core/graph'
-import { boxesOverlap } from '../src/core/geometry'
 import { buildNetwork } from '../src/core/network'
 import { strayOverlaps } from '../src/core/build'
 import { sites } from '../src/sites'
@@ -13,17 +12,7 @@ const HOUR = 3600
 
 /** Overlapping pairs right now, on the same bridge level. */
 export function overlaps(sim: Sim): string[] {
-  const out: string[] = []
-  const b = sim.vehicles.map((v) => ({ v, ...sim.body(v) }))
-  for (let i = 0; i < b.length; i++) {
-    for (let j = i + 1; j < b.length; j++) {
-      if (Math.abs(b[i].x - b[j].x) > 6 || Math.abs(b[i].y - b[j].y) > 6) continue
-      if (Math.abs(b[i].level - b[j].level) < 0.5 && boxesOverlap(b[i], b[j])) {
-        out.push(`${sim.time.toFixed(1)} s: #${b[i].v.id} on ${b[i].v.seg.id} and #${b[j].v.id} on ${b[j].v.seg.id}`)
-      }
-    }
-  }
-  return out
+  return sim.clashes().map(([a, b]) => `${sim.time.toFixed(1)} s: #${a.id} on ${a.seg.id} and #${b.id} on ${b.seg.id}`)
 }
 
 /** The safety and flow checks every site must pass. One file per site lets them run in parallel. */
