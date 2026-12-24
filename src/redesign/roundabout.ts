@@ -20,7 +20,19 @@ export function roundabout(ctx: Context, lanes: 1 | 2): Result {
   if (!j) return { no: 'There is no junction of three or more legs on one level here.' }
   const wide = [...j.in, ...j.out].some((r) => through(graph, r).length > 1)
   if (lanes === 2 && !wide) return { no: 'Every road here has one lane each way, so one lane round is enough.' }
+  const r = circle(ctx, j, lanes)
+  if ('no' in r) return r
+  return {
+    graph: r.graph,
+    notes: [
+      `${lanes === 1 ? 'One lane' : 'Two lanes'} round, ${r.across} ft across, ${legCount(j)} legs. Entering traffic yields.`,
+      surveyed(j.at, r.edge, land) ? 'Clear of mapped buildings. Property lines are not in the map data.' : 'Building outlines are not available here, so the space was not checked.',
+    ],
+  }
+}
 
+/** The smallest circle that fits this junction. */
+export function circle({ graph, demand, land }: Context, j: Junction, lanes: 1 | 2): { graph: LaneGraph; across: number; edge: number } | { no: string } {
   let why = 'its legs are too close together'
   for (let r = lanes === 1 ? 15 : 22; r <= (lanes === 1 ? 26 : 34); r++) {
     const edge = r + W / 2 + 2
@@ -34,13 +46,7 @@ export function roundabout(ctx: Context, lanes: 1 | 2): Result {
       why = 'some trips would have no way through'
       continue
     }
-    return {
-      graph: built,
-      notes: [
-        `${lanes === 1 ? 'One lane' : 'Two lanes'} round, ${across(edge)} ft across, ${legCount(j)} legs. Entering traffic yields.`,
-        surveyed(j.at, edge, land) ? 'Clear of mapped buildings. Property lines are not in the map data.' : 'Building outlines are not available here, so the space was not checked.',
-      ],
-    }
+    return { graph: built, across: across(edge), edge }
   }
   return { no: `It does not fit: ${why}.` }
 }
@@ -49,7 +55,9 @@ const across = (r: number) => Math.round((2 * r * FEET) / 5) * 5
 /** Lanes that carry on from upstream, as opposed to turn pockets. */
 const through = (g: LaneGraph, r: Road) => {
   const fed = new Set([...g.connectors.map((c) => c.to), ...Object.values(g.entries).flat()])
-  return r.lanes.filter((l) => fed.has(l.id))
+  const kept = r.lanes.filter((l) => fed.has(l.id))
+  // A ramp that branches off beside a freeway lane has nothing feeding it; its longest lane carries on.
+  return kept.length ? kept : [r.lanes.reduce((a, b) => (new Path(b.pts).length > new Path(a.pts).length ? b : a))]
 }
 
 function build(graph: LaneGraph, j: Junction, n: 1 | 2, r: number): LaneGraph | string {
@@ -127,9 +135,11 @@ function build(graph: LaneGraph, j: Junction, n: 1 | 2, r: number): LaneGraph | 
   arms.map((_, i) => arms[(begin + i) % arms.length]).forEach((a) => {
     let angle = a.angle
     while (angle < last) angle += TURN
+    // Ramps give legs that only leave or only arrive, so two of a kind can follow each other.
+    const apart = (angle - last) * r > 2 * EASE + MIN_ARC
     last = angle
     let node = nodes[nodes.length - 1]
-    if (!node || (a.end === 'out' && node.in.length)) nodes.push((node = { out: [], in: [], from: angle, to: angle }))
+    if (!node || apart || (a.end === 'out' && node.in.length)) nodes.push((node = { out: [], in: [], from: angle, to: angle }))
     node[a.end].push(a)
     if (a.end === 'out') node.from = Math.min(node.from, angle)
     node.to = angle

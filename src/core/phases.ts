@@ -24,7 +24,10 @@ export function assumePhases(conns: Connector[], a: Approaches, arrowPhases = tr
   while (left.length) {
     const first = left.shift()!
     // Approaches on the same heading (such as a slip lane) or facing each other share a phase.
-    const group = [first, ...left.filter((b) => apart(b, first) < rad(20)), ...left.filter((b) => Math.abs(apart(b, first) - Math.PI) < rad(35))]
+    // Two legs that are not in line with each other never face the same one.
+    const off = (b: string) => Math.abs(apart(b, first) - Math.PI)
+    const facing = left.filter((b) => off(b) < rad(35)).sort((a, b) => off(a) - off(b))
+    const group = [first, ...left.filter((b) => apart(b, first) < rad(20)), ...facing.filter((b) => apart(b, facing[0]) < rad(20))]
     for (const b of group.slice(1)) left.splice(left.indexOf(b), 1)
     groups.push(group)
   }
@@ -52,12 +55,37 @@ export function assumePhases(conns: Connector[], a: Approaches, arrowPhases = tr
         const { lane, turn } = info.get(id)!
         return turn > rad(35) && conns.filter((c) => c.from === lane).every((c) => info.get(c.id)!.turn > rad(35))
       })
-      const clear = arrowPhases && arrows.every((p) => arrows.every((q) => !clash.has(`${p}|${q}`)))
+      // Yielding across three lanes or more is not allowed; those turns always get their arrow.
+      const must = arrows.some((id) => new Set(all.filter((q) => info.get(q)!.from !== info.get(id)!.from && clash.has(`${id}|${q}`) && Math.abs(info.get(q)!.turn) < rad(35)).map((q) => info.get(q)!.lane)).size >= 3)
+      const clear = (arrowPhases || must) && arrows.every((p) => arrows.every((q) => !clash.has(`${p}|${q}`)))
       if (arrows.length && clear) phases.push({ go: arrows, green: 10, ...change })
-      phases.push({ go: s.go, permissive: s.permissive, green: Math.min(34, 12 + 7 * Math.max(...roads.map(a.lanes))), ...change })
+      const wait = must && clear ? s.permissive.filter((id) => !arrows.includes(id)) : s.permissive
+      phases.push({ go: s.go, permissive: wait, green: Math.min(34, 12 + 7 * Math.max(...roads.map(a.lanes))), ...change })
       return true
     }
     if (!add(group)) for (const road of group) add([road])
   }
   return phases
+}
+
+/** Lets every movement also run in any phase it does not clash with, then drops phases nobody needs. */
+export function compactPhases(conns: Connector[], phases: Phase[]): Phase[] {
+  const clash = new Set<string>()
+  for (const k of findConflicts(conns.map((c) => ({ id: c.id, path: new Path(c.pts), from: c.from, to: c.to, level: c.level })))) {
+    if (k.kind !== 'diverge') clash.add(`${k.a}|${k.b}`).add(`${k.b}|${k.a}`)
+  }
+  const out = phases.map((p) => ({ ...p, go: [...p.go], permissive: [...(p.permissive ?? [])] }))
+  for (const p of out) {
+    for (const { id } of conns) {
+      const others = [...p.go, ...p.permissive].filter((q) => q !== id)
+      if (!p.go.includes(id) && others.every((q) => !clash.has(`${id}|${q}`))) {
+        p.go.push(id)
+        p.permissive = p.permissive.filter((q) => q !== id)
+      }
+    }
+  }
+  for (let i = out.length - 1; i >= 0 && out.length > 1; i--) {
+    if ([...out[i].go, ...out[i].permissive].every((id) => out.some((p, k) => k !== i && p.go.includes(id)))) out.splice(i, 1)
+  }
+  return out
 }

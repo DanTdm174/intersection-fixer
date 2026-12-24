@@ -3,6 +3,9 @@ import { retiming, turnBan, turnLanes, type Result } from './changes'
 import type { Context, Land } from './layout'
 import type { LaneGraph } from '../core/graph'
 import { roundabout } from './roundabout'
+import { divergingDiamond, longerMerges, rampMeters, rampRoundabouts } from './interchange'
+import { moveLeg, realign } from './legs'
+import { medianUturn, restrictedCrossing } from './uturns'
 
 export interface Design { id: string; name: string; graph: LaneGraph; notes: string[] }
 export interface Refusal { id: string; name: string; why: string }
@@ -13,6 +16,14 @@ const ALL: { id: string; name: string; make: (c: Context) => Result }[] = [
   { id: 'ban', name: 'Ban some left turns', make: turnBan },
   { id: 'round1', name: 'One-lane roundabout', make: (c) => roundabout(c, 1) },
   { id: 'round2', name: 'Two-lane roundabout', make: (c) => roundabout(c, 2) },
+  { id: 'mut', name: 'Median U-turns', make: medianUturn },
+  { id: 'rcut', name: 'Restricted crossing U-turns', make: restrictedCrossing },
+  { id: 'realign', name: 'Realign skewed legs', make: realign },
+  { id: 'moveleg', name: 'Move the quietest leg', make: moveLeg },
+  { id: 'ddi', name: 'Diverging diamond', make: divergingDiamond },
+  { id: 'ramps', name: 'Ramp roundabouts', make: rampRoundabouts },
+  { id: 'meter', name: 'Ramp meters', make: rampMeters },
+  { id: 'merge', name: 'Longer merge lanes', make: longerMerges },
 ]
 
 /** Tries every redesign on a site. Those that cannot be built come back with the reason. */

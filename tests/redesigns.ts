@@ -45,7 +45,7 @@ export function checkRedesigns(name: string, get: () => Context, expected: strin
     const { designs, refused } = redesigns(c)
     test('offers what fits and says why the rest does not', () => {
       expect(designs.map((d) => d.id)).toEqual(expected)
-      expect(designs.length + refused.length).toBe(5)
+      expect(designs.length + refused.length).toBe(13)
       for (const r of refused) expect(r.why.length).toBeGreaterThan(10)
       expect(JSON.stringify(c.graph)).toBe(before)
     })

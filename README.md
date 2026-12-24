@@ -3,7 +3,7 @@
 Simulated concept, not engineering advice.
 
 Pick a US junction on the map, check the layout read from OpenStreetMap, find redesigns that fit, and
-watch traffic before and after. Phase 3 of 5. More redesigns come next.
+watch traffic before and after. Phase 4 of 5. Next: 50 varied real sites and the failure rate.
 
 ```bash
 npm install
@@ -36,10 +36,18 @@ OpenStreetMap has no traffic counts or signal timing, so volumes, turning shares
 
 Each redesign takes any lane graph and returns a new one, or the reason it does not work there.
 
-- **Retime the signal**: green times from the Highway Capacity Manual delay formula, for the volumes on screen. It never tries the simulator, so it is not tuned on the runs that judge it.
+- **Retime the signal**: phases and green times with the least delay by the Highway Capacity Manual formula, for the volumes on screen. Cycles run 60 to 140 seconds. It never tries the simulator, so it is not tuned on the runs that judge it. Every design with a signal gets the same treatment, so road changes are not credited with what timing alone can do.
 - **Add left-turn lanes**: where left turns share a lane, the approach is long enough and the wider road clears its neighbours.
 - **Ban some left turns**: only where every driver still has a way round inside the site.
 - **Roundabout**, one or two lanes: any number and angle of legs, if they are far enough apart and the circle fits.
+- **Median U-turns**: no left turns at a four-leg signal. Drivers pass it, turn round about 490 ft on, and turn right.
+- **Restricted crossing U-turns**: side streets may only turn right, then turn round. Not offered where the side street is busy.
+- **Realign skewed legs**: turns the quieter legs by up to 32° where legs meet at under 65°.
+- **Move the quietest leg**: with five legs or more, that leg gets its own stop-controlled junction on a neighbour.
+- **Diverging diamond**: the two directions swap sides between the ramps. It pays off with heavy left turns onto the ramps, and usually loses without them.
+- **Ramp roundabouts**: one at each end of a diamond interchange.
+- **Ramp meters**: one car per green, at a rate set by the room left on the freeway. Not offered below about 1,250 vehicles per hour per lane.
+- **Longer merge lanes**: up to about 1,200 ft beside the freeway, or on to the next exit.
 
 Fit is checked against mapped buildings within 160 m. Property lines, slopes and utilities are not in the
 data. Where no buildings are mapped, the app says the space was not checked.
@@ -56,6 +64,8 @@ always goes first, so cars cannot overlap and claims cannot wait on each other i
 
 ## Limits
 
+- Ramp meters and longer merge lanes made no clear difference at the saved interchanges. Merging breakdowns were not calibrated against real freeways, so the simulator may understate what they do.
+- Left turns across three lanes or more are assumed to have their own arrow.
 - Cars only: no trucks, pedestrians or bikes. No right turn on red. Fixed-time signals.
 - IDM drivers avoid crashes by design, so near misses only compare designs. They do not predict crashes.
 - Today's signal timing is assumed, so gains over it are too.

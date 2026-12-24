@@ -98,7 +98,7 @@ function Item({ name, runs, max, on, onClick, before, notes }: { name: string; r
           {v.verdict === 'same' ? 'No clear difference in delay' : v.verdict === 'better' ? `Better: ${secs(-v.change)} s less delay (${pct}%)` : `Worse: ${secs(v.change)} s more delay (${pct}%)`}
         </span>
       )}
-      {near && flow && <span className="block text-sm text-ink/75 tabular-nums">{secs(d!.low)}–{secs(d!.high)} s range, {count(flow.mean)} vehicles/h, {count(near.mean)} near misses</span>}
+      {near && flow && <span className="block text-sm text-ink/75 tabular-nums">{secs(d!.low)}–{secs(d!.high)} s range, {count(flow.mean)} vehicles/h, {count(near.mean)} near {Math.round(near.mean) === 1 ? 'miss' : 'misses'}</span>}
       {near && oldNear !== undefined && near.mean > oldNear * 1.5 + 3 && <span className="block text-sm font-semibold text-[#8a5a00]">More near misses than the current layout ({count(oldNear)})</span>}
       {on && notes?.map((n) => <span key={n} className="mt-1 block text-sm">{n}</span>)}
     </button>

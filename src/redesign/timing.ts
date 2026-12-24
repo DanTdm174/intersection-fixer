@@ -1,10 +1,12 @@
-import type { LaneGraph } from '../core/graph'
+import type { LaneGraph, Signal } from '../core/graph'
 import { buildNetwork } from '../core/network'
 import type { DemandSpec } from '../sim/demand'
 import { assignFlows } from './layout'
 
 const SATURATION = 1750 // vehicles per hour of green per lane
 const MIN_GREEN = 7
+/** Shorter cycles leave people on foot no time to cross, though none are simulated. s */
+const MIN_CYCLE = 60
 const MAX_CYCLE = 140
 
 /** Mean delay by the Highway Capacity Manual formula: uniform arrivals plus random and overflow delay. */
@@ -18,14 +20,16 @@ function laneDelay(flow: number, capacity: number, share: number, cycle: number)
  * Sets the greens of every signal for the given demand by formula, never by trying the simulator,
  * so the design is not tuned on the runs that later judge it. Phase order stays as it is.
  */
-export const retime = (g: LaneGraph, demand: DemandSpec): LaneGraph => timed(g, demand).graph
+export const retime = (g: LaneGraph, demand: DemandSpec): LaneGraph => {
+  const time = timer(g, demand)
+  return { ...g, signals: g.signals.map((s) => time(s).signal) }
+}
 
-/** Also gives the predicted total delay, for choosing between phase plans. */
-export function timed(g: LaneGraph, demand: DemandSpec): { graph: LaneGraph; delay: number } {
+/** Finds the best greens for any phase plan on this road layout, with the total delay to expect. */
+export function timer(g: LaneGraph, demand: DemandSpec): (sig: Signal) => { signal: Signal; delay: number } {
   const net = buildNetwork(g)
   const { flow } = assignFlows(net, demand)
-  let delay = 0
-  const signals = g.signals.map((sig) => {
+  return (sig) => {
     const conns = [...net.conns.values()].filter((c) => c.signal?.id === sig.id)
     const lanes = [...new Set(conns.map((c) => c.from))].map((l) => {
       const out = l.out.filter((c) => c.signal?.id === sig.id).map((c) => ({ c, q: flow.get(c.id) ?? 0 }))
@@ -49,7 +53,7 @@ export function timed(g: LaneGraph, demand: DemandSpec): { graph: LaneGraph; del
         return t + l.total * laneDelay(l.total, share * SATURATION, share, cycle)
       }, 0)
     }
-    let green = sig.phases.map(() => 12)
+    let green = sig.phases.map(() => Math.max(12, Math.ceil((MIN_CYCLE - lost) / sig.phases.length)))
     let best = score(green)
     for (const step of [8, 4, 2, 1]) {
       for (let again = true, n = 0; again && n < 60; n++) {
@@ -58,14 +62,13 @@ export function timed(g: LaneGraph, demand: DemandSpec): { graph: LaneGraph; del
         // Trading time between two phases keeps the cycle and can help where neither change does alone.
         for (let i = 0; i < green.length; i++) for (let k = 0; k < green.length; k++) if (i !== k) tries.push(green.map((v, q) => (q === i ? v + step : q === k ? v - step : v)))
         for (const t of tries) {
-          if (t.some((v) => v < MIN_GREEN) || t.reduce((a, b) => a + b, 0) + lost > MAX_CYCLE) continue
+          const cycle = t.reduce((a, b) => a + b, 0) + lost
+          if (t.some((v) => v < MIN_GREEN) || cycle > MAX_CYCLE || cycle < MIN_CYCLE) continue
           const s = score(t)
           if (s < best - 1e-6) [best, green, again] = [s, t, true]
         }
       }
     }
-    delay += best
-    return { ...sig, phases: sig.phases.map((p, i) => ({ ...p, green: green[i] })) }
-  })
-  return { graph: { ...g, signals }, delay }
+    return { signal: { ...sig, phases: sig.phases.map((p, i) => ({ ...p, green: green[i] })) }, delay: best }
+  }
 }

@@ -1,36 +1,61 @@
 import { LANE_WIDTH as W, connectPath } from '../core/build'
 import { Path, dist, rad, type Vec } from '../core/geometry'
-import type { Lane, LaneGraph } from '../core/graph'
+import type { Lane, LaneGraph, Phase } from '../core/graph'
 import { levels } from '../core/network'
-import { assumePhases } from '../core/phases'
+import type { DemandSpec } from '../sim/demand'
+import { assumePhases, compactPhases } from '../core/phases'
 import {
   allServed, endPose, junctionsOf, legName, mainJunction, roadsOf, straysNear, surveyed, toBuilding, turnOf, type Context, type Junction,
 } from './layout'
-import { retime, timed } from './timing'
+import { retime, timer } from './timing'
 
 /** Outcome of trying one redesign on a site. */
 export type Result = { graph: LaneGraph; notes: string[] } | { no: string }
 
 const LEFT = rad(35)
 
-/** Fresh phases for one signal, after its approaches changed. */
-export function rephase(g: LaneGraph, signal: string, arrows = true): LaneGraph {
-  const roads = roadsOf(g)
+/** The ordinary ways to run this signal: with and without arrow phases, and with movements overlapping. */
+function phasePlans(g: LaneGraph, signal: string): { arrows: boolean; phases: Phase[] }[] {
+  const roads = roadsOf(g, 'end')
   const conns = g.connectors.filter((c) => c.control.kind === 'signal' && c.control.signal === signal)
   const byId = new Map(g.lanes.map((l) => [l.id, l]))
-  const phases = assumePhases(conns, {
-    road: (lane) => roads.get(lane)!.id,
-    turn: turnOf,
-    heading: (id) => endPose(byId.get(id)!).h,
-    lanes: (id) => roads.get(id)!.lanes.length,
-    speed: Math.max(...conns.map((c) => byId.get(c.from)!.speed)),
-  }, arrows)
-  return { ...g, signals: g.signals.map((s) => (s.id === signal ? { ...s, phases } : s)) }
+  return [true, false].flatMap((arrows) => {
+    const phases = assumePhases(conns, {
+      road: (lane) => roads.get(lane)!.id,
+      turn: turnOf,
+      heading: (id) => endPose(byId.get(id)!).h,
+      lanes: (id) => roads.get(id)!.lanes.length,
+      speed: Math.max(...conns.map((c) => byId.get(c.from)!.speed)),
+    }, arrows)
+    return [{ arrows, phases }, { arrows, phases: compactPhases(conns, phases) }]
+  })
+}
+
+/** Gives one signal the phase plan and green times with the least delay by formula. */
+export function resignal(g: LaneGraph, signal: string, demand: DemandSpec): { graph: LaneGraph; arrows: boolean } {
+  const time = timer(g, demand)
+  const old = g.signals.find((s) => s.id === signal)!
+  const best = phasePlans(g, signal).map((p) => ({ arrows: p.arrows, ...time({ ...old, phases: p.phases }) })).reduce((a, b) => (b.delay < a.delay ? b : a))
+  return { arrows: best.arrows, graph: { ...g, signals: g.signals.map((s) => (s.id === signal ? best.signal : s)) } }
 }
 
 export function retiming({ graph, demand }: Context): Result {
   if (!graph.signals.length) return { no: 'There is no traffic signal here to retime.' }
-  return { graph: retime(graph, demand), notes: ['Same lanes and phases; only the green times change.'] }
+  const time = timer(graph, demand)
+  let changed = 0
+  const signals = graph.signals.map((s) => {
+    const same = time(s)
+    // New phase plans are offered to every design with a signal, so they are offered here too. Otherwise
+    // road changes would get credit for what the signal alone can do.
+    const plan = phasePlans(graph, s.id).map((p) => time({ ...s, phases: p.phases })).reduce((a, b) => (b.delay < a.delay ? b : a))
+    if (plan.delay >= same.delay * 0.97) return same.signal
+    changed++
+    return plan.signal
+  })
+  return {
+    graph: { ...graph, signals },
+    notes: [changed ? `Same lanes. New phases${signals.length > 1 ? ` at ${changed} of ${signals.length} signals` : ''} and new green times.` : 'Same lanes and phases; only the green times change.'],
+  }
 }
 
 /** Bans crossing left turns, one approach at a time, wherever every trip can still be made. */
@@ -143,10 +168,9 @@ export function turnLanes(ctx: Context): Result {
   if (!added) return { no: refused.length ? `No approach has room. ${refused.join('; ')}.` : 'Every approach that needs a left-turn lane already has one.' }
   if (!allServed(current, demand)) return { no: 'The new lanes would cut off some trips.' }
   if (j.signal) {
-    const [arrows, plain] = [true, false].map((a) => timed(rephase(current, j.signal!, a), demand))
-    const pick = arrows.delay < plain.delay ? arrows : plain
+    const pick = resignal(current, j.signal, demand)
     current = pick.graph
-    notes.push(`The signal gets new green times, and left turns ${pick === arrows ? 'get their own arrow' : 'yield on green, since an arrow phase would cost more time than it saves'}.`)
+    notes.push(`The signal gets new green times, and left turns ${pick.arrows ? 'get their own arrow' : 'yield on green, since an arrow would cost more time than it saves'}.`)
   }
   if (refused.length) notes.push(`Not added on ${refused.join('; ')}.`)
   notes.push(surveyed(j.at, 100, land) ? 'Clear of mapped buildings. Property lines are not in the map data.' : 'Building outlines are not available here, so the space was not checked.')
@@ -180,13 +204,13 @@ function addPocket(graph: LaneGraph, j: Junction, road: string[], first: string,
 }
 
 /** Redraws connectors that touch any of these lanes. Signals are rebuilt separately. */
-function rejoin(g: LaneGraph, lanes: Set<string>) {
+export function rejoin(g: LaneGraph, lanes: Set<string>) {
   const byId = new Map(g.lanes.map((l) => [l.id, l]))
   for (const c of g.connectors) if (lanes.has(c.from) || lanes.has(c.to)) Object.assign(c, connectPath(byId.get(c.from)!, byId.get(c.to)!))
 }
 
 /** Moves stop lines back until turning paths clear every lane, if they ever do. */
-function settle(g: LaneGraph, j: Junction, allowed: Set<string>): LaneGraph | undefined {
+export function settle(g: LaneGraph, j: Junction, allowed: Set<string>): LaneGraph | undefined {
   const at = j.at
   for (let round = 0; round < 14; round++) {
     const bad = [...straysNear(g, at, 110)].filter((k) => !allowed.has(k))

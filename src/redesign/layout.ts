@@ -30,17 +30,27 @@ export const endPose = (l: Lane) => {
 }
 export const startPose = (l: Lane) => new Path(l.pts).at(0)
 
-export function roadsOf(g: LaneGraph): Map<string, Road> {
-  const byId = new Map(g.lanes.map((l) => [l.id, l]))
+/**
+ * Lanes grouped into roads. With `at`, only lanes that also start (or end) level with each other count, so
+ * a ramp is told apart from the freeway it runs beside.
+ */
+export function roadsOf(g: LaneGraph, at?: 'start' | 'end'): Map<string, Road> {
+  const tip = (l: Lane) => l.pts[at === 'start' ? 0 : l.pts.length - 1]
+  const level = (l: Lane) => {
+    const near = (id?: string) => (id && at && dist(tip(l), tip(all.get(id) ?? l)) > 14 ? undefined : id)
+    return at ? { ...l, left: near(l.left), right: near(l.right) } : l
+  }
+  const all = new Map(g.lanes.map((l) => [l.id, l]))
+  const byId = new Map(g.lanes.map((l) => [l.id, level(l)]))
   const out = new Map<string, Road>()
-  for (const l of g.lanes) {
+  for (const l of byId.values()) {
     if (out.has(l.id)) continue
     let first = l
     for (const seen = new Set([l.id]); first.left && byId.has(first.left) && !seen.has(first.left); ) seen.add((first = byId.get(first.left)!).id)
     const lanes: Lane[] = []
     for (let q: Lane | undefined = first; q && !lanes.includes(q); q = q.right ? byId.get(q.right) : undefined) lanes.push(q)
     if (!lanes.includes(l)) lanes.push(l)
-    const road = { id: first.id, lanes }
+    const road = { id: first.id, lanes: lanes.map((q) => all.get(q.id)!) }
     for (const q of lanes) out.set(q.id, road)
   }
   return out
@@ -95,7 +105,8 @@ export function assignFlows(net: Network, demand: DemandSpec) {
 }
 
 export function junctionsOf(g: LaneGraph, net: Network, demand: DemandSpec): Junction[] {
-  const roads = roadsOf(g)
+  const into = roadsOf(g, 'end')
+  const outOf = roadsOf(g, 'start')
   const parent = new Map(g.connectors.map((c) => [c.id, c.id]))
   const root = (id: string): string => (parent.get(id) === id ? id : root(parent.get(id)!))
   const seen = new Map<string, string>()
@@ -104,8 +115,8 @@ export function junctionsOf(g: LaneGraph, net: Network, demand: DemandSpec): Jun
     else seen.set(key, id)
   }
   for (const c of g.connectors) {
-    tie(`in ${roads.get(c.from)!.id}`, c.id)
-    tie(`out ${roads.get(c.to)!.id}`, c.id)
+    tie(`in ${into.get(c.from)!.id}`, c.id)
+    tie(`out ${outOf.get(c.to)!.id}`, c.id)
     if (c.control.kind === 'signal') tie(`signal ${c.control.signal}`, c.id)
   }
   for (const k of net.conflicts) parent.set(root(k.a), root(k.b))
@@ -113,16 +124,16 @@ export function junctionsOf(g: LaneGraph, net: Network, demand: DemandSpec): Jun
   const groups = new Map<string, Connector[]>()
   for (const c of g.connectors) groups.set(root(c.id), [...(groups.get(root(c.id)) ?? []), c])
   return [...groups.values()].map((conns) => {
-    const into = [...new Set(conns.map((c) => roads.get(c.from)!))]
-    const out = [...new Set(conns.map((c) => roads.get(c.to)!))]
+    const ins = [...new Set(conns.map((c) => into.get(c.from)!))]
+    const out = [...new Set(conns.map((c) => outOf.get(c.to)!))]
     // Each road counts once, however many lanes it has.
     const mean = (pts: Vec[]) => ({ x: pts.reduce((t, p) => t + p.x, 0) / pts.length, y: pts.reduce((t, p) => t + p.y, 0) / pts.length })
     const at = mean([
-      ...into.map((r) => mean(r.lanes.filter((l) => conns.some((c) => c.from === l.id)).map(endPose))),
+      ...ins.map((r) => mean(r.lanes.filter((l) => conns.some((c) => c.from === l.id)).map(endPose))),
       ...out.map((r) => mean(r.lanes.filter((l) => conns.some((c) => c.to === l.id)).map(startPose))),
     ])
     const s = conns.find((c) => c.control.kind === 'signal')?.control
-    return { conns, in: into, out, at, flow: conns.reduce((t, c) => t + (flow.get(c.id) ?? 0), 0), signal: s?.kind === 'signal' ? s.signal : undefined }
+    return { conns, in: ins, out, at, flow: conns.reduce((t, c) => t + (flow.get(c.id) ?? 0), 0), signal: s?.kind === 'signal' ? s.signal : undefined }
   })
 }
 
@@ -135,6 +146,26 @@ export function legCount(j: Junction): number {
   const legs: number[] = []
   for (const a of angles) if (!legs.some((b) => Math.abs(wrap(a - b)) < 0.35)) legs.push(a)
   return legs.length
+}
+
+/** One direction out of a junction: the road in from there, the road out to there, or both. */
+export interface Leg { angle: number; in?: Road; out?: Road; name: string }
+
+export function legsOf(g: LaneGraph, j: Junction): Leg[] {
+  const legs: Leg[] = []
+  const add = (angle: number, side: 'in' | 'out', r: Road) => {
+    // The two sides of one street belong together even where one of them bends away.
+    const own = legName(g, r)
+    const same = legs.find((l) => own && !l[side] && l.name === own && Math.abs(wrap(l.angle - angle)) < 1)
+    const near = same ?? legs.filter((l) => !l[side]).sort((a, b) => Math.abs(wrap(a.angle - angle)) - Math.abs(wrap(b.angle - angle)))[0]
+    if (near && (near === same || Math.abs(wrap(near.angle - angle)) < 0.35)) {
+      near[side] = r
+      near.name = legName(g, r) ?? near.name
+    } else legs.push({ angle, [side]: r, name: legName(g, r) ?? 'the road to the next junction' })
+  }
+  for (const r of j.in) add(wrap(endPose(r.lanes[0]).h + Math.PI), 'in', r)
+  for (const r of j.out) add(startPose(r.lanes[0]).h, 'out', r)
+  return legs.sort((a, b) => a.angle - b.angle)
 }
 
 /** The busiest place where at least three legs cross on one level. */
