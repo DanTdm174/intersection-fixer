@@ -1,0 +1,12 @@
+@import 'tailwindcss';
+
+@theme {
+  --font-sans: 'Overpass Variable', ui-sans-serif, system-ui, sans-serif;
+  --color-sign: #00643c;
+  --color-sign-dark: #004d2e;
+  --color-ink: #24302b;
+}
+
+:root {
+  color-scheme: light;
+}

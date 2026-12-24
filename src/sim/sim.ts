@@ -1,0 +1,651 @@
+import { lightAt } from '../core/graph'
+import { wrap, type Box, type Pose } from '../core/geometry'
+import type { ConnSeg, LaneSeg, Link, Network, Seg } from '../core/network'
+import type { Arrival, Driver } from './demand'
+import {
+  COMFORT_BRAKE, DT, HARD_BRAKE, MAX_BRAKE, idm, speedBehind, speedFor, speedToStop, travelTime,
+} from './driving'
+
+export const CAR_WIDTH = 1.9
+const LOOKAHEAD = 150
+const STOP_SHORT = 0.8 // where drivers stop, before the line
+const CHANGE_MIN = 12 // shortest distance over which a lane change completes
+const NEAR_MISS_TTC = 1.5
+
+/** A right to pass through a connector. Earlier claims always go first wherever paths conflict. */
+interface Claim { veh: Vehicle; conn: ConnSeg; order: number; start: number }
+
+export interface Vehicle {
+  id: number
+  origin: string
+  dest: string
+  length: number
+  driver: Driver
+  seg: Seg
+  /** Front bumper position along seg. */
+  s: number
+  v: number
+  a: number
+  /** Total distance driven by the front bumper. */
+  odo: number
+  delay: number
+  claims: Claim[]
+  /** Segments the rear may still occupy, most recent first. */
+  trail: Seg[]
+  change?: { from: LaneSeg; done: number; total: number }
+  lastChange: number
+  /** When it came to rest at the current stop line. */
+  stoppedAt?: number
+  /** Turned away at the line only because the exit is full. */
+  exitFull: boolean
+  waiting: number
+}
+
+interface Slot { veh: Vehicle; s: number }
+interface Approach { veh: Vehicle; d: number }
+interface Leader { gap: number; veh: Vehicle }
+
+export interface Metrics {
+  time: number
+  demanded: number
+  finished: number
+  active: number
+  queuedOutside: number
+  meanDelay: number // s per vehicle, including time spent waiting to enter the model
+  throughput: number // vehicles per hour
+  nearMisses: number
+}
+
+export interface SimOptions {
+  /** Vehicles scheduled before this time are simulated but not measured. */
+  warmup?: number
+}
+
+export class Sim {
+  time = 0
+  vehicles: Vehicle[] = []
+  /** Rule breaches the model should make impossible; tests assert this stays empty. */
+  faults: string[] = []
+  onCross?: (veh: Vehicle, conn: ConnSeg) => void
+
+  private readonly warmup: number
+  private next = 0
+  private outside = new Map<string, Arrival[]>()
+  private order = 0
+  private slots: Slot[][]
+  private active: Claim[][] // by connector index
+  private approaching: Approach[][] // by connector index
+  private measured = 0
+  private finished = 0
+  private exits = 0
+  private delayDone = 0
+  private near = new Set<string>()
+
+  constructor(readonly net: Network, readonly arrivals: Arrival[], opts: SimOptions = {}) {
+    this.warmup = opts.warmup ?? 0
+    this.slots = net.segs.map(() => [])
+    this.active = net.segs.map(() => [])
+    this.approaching = net.segs.map(() => [])
+  }
+
+  step() {
+    this.spawn()
+    this.index()
+    this.releaseClaims()
+    this.makeClaims()
+    this.changeLanes()
+    for (const v of this.vehicles) v.a = this.acceleration(v)
+    this.cooperate()
+    this.move()
+    this.time += DT
+  }
+
+  run(until: number) {
+    while (this.time < until - DT / 2) this.step()
+    return this.metrics()
+  }
+
+  metrics(): Metrics {
+    let delay = this.delayDone
+    for (const v of this.vehicles) if (this.counts(v.id)) delay += v.delay
+    let queued = 0
+    for (const q of this.outside.values()) {
+      for (const a of q) {
+        queued++
+        if (a.time >= this.warmup) delay += this.time - a.time
+      }
+    }
+    const span = this.time - this.warmup
+    return {
+      time: this.time,
+      demanded: this.measured,
+      finished: this.finished,
+      active: this.vehicles.length,
+      queuedOutside: queued,
+      meanDelay: this.measured ? delay / this.measured : 0,
+      throughput: span > 0 ? (this.exits / span) * 3600 : 0,
+      nearMisses: this.near.size,
+    }
+  }
+
+  private counts = (id: number) => this.arrivals[id].time >= this.warmup
+
+  // ---- bookkeeping ----------------------------------------------------------------------------
+
+  private spawn() {
+    while (this.next < this.arrivals.length && this.arrivals[this.next].time <= this.time) {
+      const a = this.arrivals[this.next++]
+      if (a.time >= this.warmup) this.measured++
+      const q = this.outside.get(a.origin)
+      if (q) q.push(a)
+      else this.outside.set(a.origin, [a])
+    }
+    for (const q of this.outside.values()) {
+      while (q.length && this.enter(q[0])) q.shift()
+    }
+  }
+
+  private enter(a: Arrival): boolean {
+    let best: { lane: LaneSeg; cost: number; v: number } | undefined
+    const lanes = this.net.entries[a.origin] ?? []
+    const cost = (l: LaneSeg) => this.net.plans[a.dest]?.[l.i]?.cost ?? Infinity
+    const cheapest = Math.min(...lanes.map(cost))
+    for (const lane of lanes) {
+      const plan = this.net.plans[a.dest]?.[lane.i]
+      if (!plan || plan.cost > cheapest + 50) continue // start in a lane that suits the trip
+      let gap = Infinity
+      let lead = 0
+      let queue = 0
+      for (const v of this.vehicles) {
+        const s = this.positionOn(v, lane)
+        if (s === undefined) continue
+        queue++
+        if (s - v.length - a.length < gap) {
+          gap = s - v.length - a.length
+          lead = v.v
+        }
+      }
+      const limit = lane.speed * a.driver.speedFactor
+      const v = gap === Infinity ? limit : Math.min(limit, speedBehind(gap - a.driver.gap, lead), gap / a.driver.headway)
+      if (gap < a.driver.gap + 1 || v < 0) continue
+      const total = plan.cost + queue * 15
+      if (!best || total < best.cost) best = { lane, cost: total, v }
+    }
+    if (!best) return false
+    this.vehicles.push({
+      id: a.id, origin: a.origin, dest: a.dest, length: a.length, driver: a.driver,
+      seg: best.lane, s: a.length, v: best.v, a: 0, odo: 0, delay: this.time - a.time,
+      claims: [], trail: [], lastChange: -99, exitFull: false, waiting: 0,
+    })
+    return true
+  }
+
+  /** Front position of a vehicle on a lane it occupies, including the lane it is still leaving. */
+  private positionOn(v: Vehicle, seg: Seg): number | undefined {
+    if (v.seg === seg) return v.s
+    if (v.change?.from === seg) return seg.path.project(v.seg.path.at(v.s)).s
+    return undefined
+  }
+
+  private insert(seg: Seg, slot: Slot) {
+    const list = this.slots[seg.i]
+    let k = list.length
+    while (k > 0 && (list[k - 1].s > slot.s || (list[k - 1].s === slot.s && list[k - 1].veh.id > slot.veh.id))) k--
+    list.splice(k, 0, slot)
+  }
+
+  private index() {
+    for (const l of this.slots) l.length = 0
+    for (const l of this.approaching) l.length = 0
+    for (const v of this.vehicles) {
+      this.insert(v.seg, { veh: v, s: v.s })
+      if (v.change) this.insert(v.change.from, { veh: v, s: this.positionOn(v, v.change.from)! })
+      const next = this.nextLine(v)
+      if (next) this.approaching[next.conn.i].push({ veh: v, d: next.d })
+    }
+  }
+
+  private plan = (v: Vehicle, lane: LaneSeg) => this.net.plans[v.dest][lane.i]
+
+  /** First connector on the vehicle's route that it has not claimed yet. */
+  private nextLine(v: Vehicle): { conn: ConnSeg; d: number } | undefined {
+    let seg = v.seg
+    let d = -v.s
+    while (d < LOOKAHEAD) {
+      d += seg.path.length
+      if (seg.kind === 'conn') seg = seg.to
+      else {
+        const p = this.plan(v, seg)
+        if (p?.do !== 'take') return undefined
+        const { conn } = p
+        if (!v.claims.some((c) => c.conn === conn && c.start > v.odo - 0.01)) return { conn, d }
+        seg = conn
+      }
+    }
+    return undefined
+  }
+
+  // ---- junction control -------------------------------------------------------------------------
+
+  private light = (c: ConnSeg) => (c.signal ? lightAt(c.signal, c.id, this.time) : undefined)
+
+  /** Right-of-way rank right now; 0 = may not go at all. */
+  private rank(c: ConnSeg): number {
+    switch (c.control.kind) {
+      case 'free': return 3
+      case 'yield': return 2
+      case 'stop': return 1
+      case 'signal': {
+        const { light } = this.light(c)!
+        return light === 'green' ? 3 : light === 'permissive' ? 2 : 0
+      }
+    }
+  }
+
+  /** On yellow or red, anyone who can still stop before the line gives up the claim. */
+  private releaseClaims() {
+    for (const v of this.vehicles) {
+      const k = v.claims.findIndex((c) => c.start > v.odo && c.conn.signal && this.rank(c.conn) === 0)
+      if (k < 0) continue
+      const { conn, start } = v.claims[k]
+      const room = start - v.odo - STOP_SHORT
+      const { light, left } = this.light(conn)!
+      const stopFrom = (b: number) => v.v * DT + (v.v * v.v) / (2 * b) <= room
+      const arrives = travelTime(start - v.odo, v.v, 1, Math.max(v.v, 0.1))
+      const makesIt = light === 'yellow' && arrives < left - 0.5
+      if (stopFrom(3) || (!makesIt && stopFrom(HARD_BRAKE))) {
+        for (const c of v.claims.splice(k)) this.drop(c)
+      }
+    }
+  }
+
+  private drop(c: Claim) {
+    const list = this.active[c.conn.i]
+    list.splice(list.indexOf(c), 1)
+  }
+
+  private makeClaims() {
+    for (const v of this.vehicles) {
+      v.exitFull = false
+      if (v.change) continue
+      // Several short segments may fit inside one braking distance.
+      for (let guard = 0; guard < 4; guard++) {
+        const next = this.nextLine(v)
+        if (!next) break
+        const { conn, d } = next
+        if (conn.control.kind === 'stop' && v.stoppedAt === undefined) {
+          if (d < STOP_SHORT + 1 && v.v < 0.3) v.stoppedAt = this.time
+          break
+        }
+        if (d > (v.v * v.v) / (2 * COMFORT_BRAKE) + v.v + 5) break
+        if (!this.mayGo(v, conn, d)) {
+          v.waiting += DT
+          break
+        }
+        const claim = { veh: v, conn, order: this.order++, start: v.odo + d }
+        v.claims.push(claim)
+        this.active[conn.i].push(claim)
+        v.stoppedAt = undefined
+        v.waiting = 0
+      }
+    }
+  }
+
+  private mayGo(v: Vehicle, conn: ConnSeg, d: number): boolean {
+    const rank = this.rank(conn)
+    if (rank === 0) return false
+    if (!this.firstInLine(v, conn)) return false
+
+    const { accel, speedFactor } = v.driver
+    const laneSpeed = conn.from.speed * speedFactor
+    const toLine = travelTime(d, v.v, accel, laneSpeed)
+    const lineSpeed = Math.min(conn.speed, Math.sqrt(v.v * v.v + 2 * accel * Math.max(0, d)))
+    const into = (s: number) => toLine + travelTime(s, lineSpeed, accel, conn.speed)
+    const isRoom = this.exitHasRoom(v, conn)
+
+    for (const x of conn.crossings) {
+      // Whoever already holds a conflicting claim must be out of the way by the time I get there.
+      for (const c of this.active[x.other.i]) {
+        const left = c.start + x.theirs[1] + c.veh.length - c.veh.odo
+        if (left <= 0) continue
+        const clear = travelTime(left, c.veh.v, c.veh.driver.accel, x.other.speed)
+        if (clear > into(x.mine[0])) return false
+      }
+      const theirRank = this.rank(x.other)
+      if (theirRank < rank) continue
+      for (const o of this.approaching[x.other.i]) {
+        if (o.veh === v || o.veh.exitFull) continue
+        if (theirRank === rank) {
+          // Equals go in order of arrival at the stop line.
+          if (o.veh.stoppedAt !== undefined && v.stoppedAt !== undefined && o.veh.stoppedAt < v.stoppedAt) {
+            if (this.exitHasRoom(o.veh, x.other)) return false
+          }
+          continue
+        }
+        // Gap acceptance: be gone, with a margin, before a priority vehicle arrives.
+        const patience = Math.max(0.6, 1.8 - v.waiting / 40)
+        const theirs = travelTime(o.d + x.theirs[0], o.veh.v, 1, x.other.from.speed * o.veh.driver.speedFactor)
+        if (theirs < into(x.mine[1] + v.length) + patience) return false
+      }
+    }
+    if (!isRoom) v.exitFull = true
+    return isRoom
+  }
+
+  private firstInLine(v: Vehicle, conn: ConnSeg): boolean {
+    for (let seg = v.seg, s = v.s; ; s = -1) {
+      const ahead = this.slots[seg.i].find((q) => q.veh !== v && q.s >= s)
+      if (ahead) return ahead.veh.claims.some((c) => c.conn.from === conn.from) || (seg.kind === 'conn' && ahead.veh.seg !== seg)
+      if (seg === conn.from) return true
+      if (seg.kind === 'conn') seg = seg.to
+      else {
+        const p = this.plan(v, seg)
+        if (p?.do !== 'take') return false
+        seg = p.conn
+      }
+    }
+  }
+
+  /** Never enter a junction without somewhere to stop beyond it. */
+  private exitHasRoom(v: Vehicle, conn: ConnSeg): boolean {
+    if (!conn.crossings.length) return true
+    let room = Infinity
+    const last = this.slots[conn.to.i][0]
+    if (last) room = last.s - last.veh.length + last.veh.v * 3
+    for (const l of conn.to.path.length < 40 ? [] : [conn.to]) {
+      for (const list of this.incoming(l)) {
+        for (const c of list) if (c.veh !== v && c.start + c.conn.path.length > c.veh.odo) room -= c.veh.length + c.veh.driver.gap
+      }
+    }
+    return room >= v.length + v.driver.gap
+  }
+
+  private into = new Map<LaneSeg, ConnSeg[]>()
+  private incoming(l: LaneSeg): Claim[][] {
+    let conns = this.into.get(l)
+    if (!conns) this.into.set(l, (conns = [...this.net.conns.values()].filter((c) => c.to === l)))
+    return conns.map((c) => this.active[c.i])
+  }
+
+  // ---- car following ----------------------------------------------------------------------------
+
+  /** Nearest vehicle ahead along the route, including siblings that have not yet peeled away. */
+  private leader(v: Vehicle, seg: Seg = v.seg, s: number = v.s): Leader | undefined {
+    let best: Leader | undefined
+    const consider = (veh: Vehicle, gap: number) => {
+      if (veh !== v && (!best || gap < best.gap)) best = { veh, gap }
+    }
+    let base = -s // distance from my front to the start of seg
+    for (let first = true; base < LOOKAHEAD; first = false) {
+      if (seg.kind === 'conn') {
+        for (const { other, until } of seg.siblings) {
+          for (const c of this.active[other.i]) {
+            const front = c.veh.odo - c.start
+            const ahead = front > -base || (front === -base && c.veh.id < v.id)
+            if (front > 0 && ahead && front - c.veh.length < until) consider(c.veh, base + front - c.veh.length)
+          }
+        }
+      }
+      for (const q of this.slots[seg.i]) {
+        if (q.veh === v) continue
+        if (first && (q.s < s || (q.s === s && q.veh.id > v.id))) continue
+        consider(q.veh, base + q.s - q.veh.length)
+        break
+      }
+      if (best) return best
+      base += seg.path.length
+      if (seg.kind === 'conn') seg = seg.to
+      else {
+        const p = this.plan(v, seg)
+        if (p?.do !== 'take') return undefined
+        seg = p.conn
+      }
+    }
+    return best
+  }
+
+  private limit = (v: Vehicle, seg: Seg) => (seg.kind === 'conn' ? seg.speed : seg.speed * v.driver.speedFactor)
+
+  private follow(v: Vehicle, lead: Leader | undefined, limit = this.limit(v, v.seg)): number {
+    const a = idm(v.v, limit, lead ? lead.gap : Infinity, lead?.veh.v ?? 0, v.driver)
+    return lead ? Math.min(a, (speedBehind(lead.gap, lead.veh.v) - v.v) / DT) : a
+  }
+
+  private acceleration(v: Vehicle): number {
+    const lead = this.leader(v)
+    let a = this.follow(v, lead)
+    if (lead) this.checkTtc(v, lead.veh, lead.gap, v.v - lead.veh.v)
+    if (v.change) {
+      // Still partly in the old lane, so respect whoever is ahead there too.
+      const old = this.leader(v, v.change.from, this.positionOn(v, v.change.from)!)
+      a = Math.min(a, this.follow(v, old))
+    }
+    let cap = Infinity
+
+    // Slow for upcoming speed limits and turns; stop at the first line without a claim.
+    let seg = v.seg
+    let d = -v.s
+    while (d < LOOKAHEAD) {
+      d += seg.path.length
+      let next: Seg
+      if (seg.kind === 'conn') next = seg.to
+      else {
+        const p = this.plan(v, seg)
+        if (!p || p.do === 'exit') break
+        if (p.do === 'change') {
+          cap = Math.min(cap, speedToStop(v.v, this.changeBy(v, p.link) + d - seg.path.length))
+          break
+        }
+        next = p.conn
+        if (!v.claims.some((c) => c.conn === p.conn && c.start > v.odo - 0.01)) {
+          if (this.mustHold(v, p.conn, d)) cap = Math.min(cap, speedToStop(v.v, d - STOP_SHORT))
+          cap = Math.min(cap, speedFor(d, this.limit(v, next), 2))
+          break
+        }
+      }
+      cap = Math.min(cap, speedFor(d, this.limit(v, next), 2))
+      seg = next
+    }
+
+    // Inside a junction, wait short of every conflict still needed by an earlier claim.
+    for (const mine of v.claims) {
+      for (const x of mine.conn.crossings) {
+        const room = mine.start + x.mine[0] - v.odo
+        if (v.odo - mine.start - v.length > x.mine[1]) continue
+        for (const c of this.active[x.other.i]) {
+          if (c.order > mine.order) continue
+          const theirs = c.veh.odo - c.start
+          if (theirs - c.veh.length > x.theirs[1]) continue
+          if (room < -0.5) this.faults.push(`${this.time.toFixed(1)} s: ${v.id} is inside a conflict held by ${c.veh.id}`)
+          cap = Math.min(cap, speedToStop(v.v, room - 0.3))
+          const ttc = room / v.v
+          if (ttc < NEAR_MISS_TTC && theirs + c.veh.v * ttc > x.theirs[0] && theirs - c.veh.length + c.veh.v * ttc < x.theirs[1]) {
+            this.addNear(v, c.veh)
+          }
+        }
+      }
+    }
+    return Math.max(-MAX_BRAKE, Math.min(a, (cap - v.v) / DT))
+  }
+
+  /** The line only matters once the car is close enough to claim it. */
+  private mustHold(v: Vehicle, conn: ConnSeg, d: number) {
+    return conn.control.kind === 'stop' || d <= (v.v * v.v) / (2 * COMFORT_BRAKE) + v.v + 5
+  }
+
+  private checkTtc(v: Vehicle, o: Vehicle, gap: number, closing: number) {
+    if (closing > 0 && gap / closing < NEAR_MISS_TTC) this.addNear(v, o)
+  }
+
+  private addNear(a: Vehicle, b: Vehicle) {
+    if (this.time >= this.warmup) this.near.add(a.id < b.id ? `${a.id}-${b.id}` : `${b.id}-${a.id}`)
+  }
+
+  // ---- lane changing (MOBIL) --------------------------------------------------------------------
+
+  /** Last point to wait for a needed gap. Staggered by side so swapping cars never sit abreast. */
+  private changeBy(v: Vehicle, link: Link): number {
+    const wait = link.range[1] - CHANGE_MIN - 4 - (link.side === 'left' ? 10 : 0)
+    const after = this.plan(v, link.lane)
+    if (after?.do !== 'change') return wait
+    // Leave room to finish this change before the next one is due.
+    const { path } = link.lane
+    return Math.min(wait, path.project(path.at(this.changeBy(v, after.link))).s - path.length + link.range[1] - CHANGE_MIN - 4)
+  }
+
+  private changeLanes() {
+    for (const v of this.vehicles) {
+      const { seg } = v
+      if (seg.kind !== 'lane' || v.change || !seg.sides.length || v.claims.some((c) => c.start > v.odo)) continue
+      const plan = this.plan(v, seg)
+      if (plan?.do === 'change') {
+        this.tryChange(v, seg, plan.link, true)
+      } else if (plan && this.time - v.lastChange > 5 && Math.round(this.time / DT) % 5 === v.id % 5) {
+        for (const link of seg.sides) {
+          const there = this.plan(v, link.lane)
+          if (there && there.do === plan.do && there.cost < plan.cost + 30 && this.tryChange(v, seg, link, false)) break
+        }
+      }
+    }
+  }
+
+  private tryChange(v: Vehicle, from: LaneSeg, link: Link, needed: boolean): boolean {
+    const { lane, range } = link
+    if (v.s < range[0] || v.s > range[1]) return false
+    const s = lane.path.project(from.path.at(v.s)).s
+    const after = this.plan(v, lane)
+    const room = Math.min(range[1] - v.s - 2, lane.path.length - s - 2, after?.do === 'change' ? this.changeBy(v, after.link) - s : Infinity)
+    const total = Math.max(CHANGE_MIN, Math.min(2.5 * v.v, room))
+    if (total > room || total < v.v * 1.2 || s < v.length) return false
+
+    const lead = this.leader(v, lane, s)
+    const list = this.slots[lane.i]
+    let behind: Slot | undefined
+    for (const q of list) if (q.veh !== v && q.s <= s) behind = q
+    const safe = needed ? -4 : -2.5
+    if (lead && lead.gap < 1) return false
+    const mine = this.follow(v, lead, this.limit(v, lane))
+    if (mine < safe) return false
+    let theirs = 0
+    let theirsNow = 0
+    if (behind) {
+      const gap = s - v.length - behind.s
+      if (gap < 1) return false
+      theirs = this.follow(behind.veh, { veh: v, gap }, this.limit(behind.veh, lane))
+      if (theirs < safe) return false
+      theirsNow = this.follow(behind.veh, this.leader(behind.veh, lane, behind.s), this.limit(behind.veh, lane))
+    }
+    if (!needed) {
+      const now = this.follow(v, this.leader(v))
+      if (mine - now + 0.3 * (theirs - theirsNow) < 0.3) return false
+    }
+    v.change = { from, done: 0, total }
+    v.lastChange = this.time
+    v.seg = lane
+    v.s = s
+    v.trail = []
+    this.insert(lane, { veh: v, s })
+    return true
+  }
+
+  /** The driver behind a merging car eases off, within comfort, to open a gap. */
+  private cooperate() {
+    for (const v of this.vehicles) {
+      if (v.seg.kind !== 'lane' || v.change) continue
+      const plan = this.plan(v, v.seg)
+      if (plan?.do !== 'change' || v.s < plan.link.range[0] || v.s > plan.link.range[1]) continue
+      const s = plan.link.lane.path.project(v.seg.path.at(v.s)).s
+      let behind: Slot | undefined
+      for (const q of this.slots[plan.link.lane.i]) if (q.s < s) behind = q
+      if (!behind) continue
+      const gap = s - v.length - behind.s
+      // Too close to help by stopping: carry on and let the merging car slot in behind.
+      if (gap > 1.5) behind.veh.a = Math.min(behind.veh.a, Math.max(-2, idm(behind.veh.v, this.limit(behind.veh, plan.link.lane), gap, v.v, behind.veh.driver)))
+    }
+  }
+
+  // ---- motion -----------------------------------------------------------------------------------
+
+  private move() {
+    const stay: Vehicle[] = []
+    for (const v of this.vehicles) {
+      const free = this.limit(v, v.seg)
+      v.v = Math.max(0, v.v + v.a * DT)
+      const dx = v.v * DT
+      v.s += dx
+      v.odo += dx
+      v.delay += DT * Math.max(0, 1 - v.v / free)
+      if (v.change && (v.change.done += dx) >= v.change.total) v.change = undefined
+      let gone = false
+      while (v.s >= v.seg.path.length) {
+        let next: Seg
+        if (v.seg.kind === 'conn') next = v.seg.to
+        else {
+          const p = this.plan(v, v.seg)
+          if (p?.do === 'exit') {
+            gone = true
+            break
+          }
+          const claim = p?.do === 'take' && v.claims.find((c) => c.conn === p.conn && c.start > v.odo - dx - 0.02)
+          if (!claim) {
+            this.faults.push(`${this.time.toFixed(1)} s: ${v.id} reached the end of ${v.seg.id} without a right to go`)
+            v.s = v.seg.path.length - 1e-6
+            v.v = 0
+            break
+          }
+          next = claim.conn
+          this.onCross?.(v, claim.conn)
+        }
+        v.s -= v.seg.path.length
+        v.trail.unshift(v.seg)
+        if (v.trail.length > 4) v.trail.pop()
+        v.seg = next
+      }
+      while (v.claims.length && v.odo - v.length > v.claims[0].start + v.claims[0].conn.path.length) this.drop(v.claims.shift()!)
+      if (!gone) stay.push(v)
+      else {
+        for (const c of v.claims) this.drop(c)
+        if (this.time >= this.warmup) this.exits++
+        if (this.counts(v.id)) {
+          this.finished++
+          this.delayDone += v.delay
+        }
+      }
+    }
+    this.vehicles = stay
+  }
+
+  // ---- where things are, for drawing and for checking --------------------------------------------
+
+  /** Pose of a point `back` metres behind the front bumper. */
+  private poseAt(v: Vehicle, back: number): Pose {
+    let s = v.s - back
+    let seg = v.seg
+    for (const prev of v.trail) {
+      if (s >= 0) break
+      seg = prev
+      s += seg.path.length
+    }
+    const p = seg.path.at(s)
+    if (!v.change) return p
+    const from = v.change.from.path
+    const f = Math.min(1, v.change.done / v.change.total)
+    const w = f * f * (3 - 2 * f)
+    const q = from.at(from.project(p).s)
+    return { x: q.x + (p.x - q.x) * w, y: q.y + (p.y - q.y) * w, h: p.h }
+  }
+
+  /** Vehicle footprint and bridge level. */
+  body(v: Vehicle): Box & { level: number } {
+    const f = this.poseAt(v, 0)
+    const r = this.poseAt(v, v.length)
+    const h = Math.atan2(f.y - r.y, f.x - r.x)
+    const [z0, z1] = v.seg.level
+    return {
+      x: (f.x + r.x) / 2, y: (f.y + r.y) / 2,
+      h: Number.isFinite(h) ? wrap(h) : f.h,
+      len: v.length, wid: CAR_WIDTH,
+      level: z0 + ((z1 - z0) * v.s) / v.seg.path.length,
+    }
+  }
+}
