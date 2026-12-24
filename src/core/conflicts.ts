@@ -57,8 +57,11 @@ export function findConflicts(paths: PathLike[]): Conflict[] {
         if (!run) return
         const { a, b, point } = run
         run = undefined
-        const sameFrom = A.from === B.from
-        if (sameFrom && a[0] > 0) return // siblings are ordered by car following already
+        // One path leading into the other: whoever is behind simply follows.
+        if (A.to === B.from && a[1] >= A.path.length - STEP && b[0] <= STEP) return
+        if (B.to === A.from && b[1] >= B.path.length - STEP && a[0] <= STEP) return
+        // Paths from one lane start together. If they part and meet again, that is an ordinary crossing.
+        const sameFrom = A.from === B.from && a[0] === 0
         out.push({
           kind: sameFrom ? 'diverge' : A.to === B.to && a[1] >= A.path.length - STEP ? 'merge' : 'cross',
           a: A.id,

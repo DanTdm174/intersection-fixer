@@ -3,7 +3,8 @@ export interface Vec { x: number; y: number }
 export interface Pose extends Vec { h: number }
 
 export const rad = (deg: number) => (deg * Math.PI) / 180
-export const dist = (a: Vec, b: Vec) => Math.hypot(a.x - b.x, a.y - b.y)
+// Plain square roots: Math.hypot is many times slower, and these run millions of times.
+export const dist = (a: Vec, b: Vec) => Math.sqrt((a.x - b.x) ** 2 + (a.y - b.y) ** 2)
 /** Wrap to (-pi, pi]. */
 export const wrap = (a: number) => {
   const r = a % (2 * Math.PI)
@@ -47,7 +48,7 @@ export class Path {
       const dy = b.y - a.y
       const l2 = dx * dx + dy * dy
       const f = l2 ? Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / l2)) : 0
-      const d = Math.hypot(a.x + dx * f - p.x, a.y + dy * f - p.y)
+      const d = Math.sqrt((a.x + dx * f - p.x) ** 2 + (a.y + dy * f - p.y) ** 2)
       if (d < best.d) best = { s: this.cum[i] + Math.sqrt(l2) * f, d }
     }
     return best

@@ -1,6 +1,6 @@
 import { Path } from './geometry'
 import { findConflicts, type Conflict } from './conflicts'
-import type { ControlRule, LaneGraph, Signal } from './graph'
+import type { ControlRule, Lane, LaneGraph, Signal } from './graph'
 
 /** A lane graph prepared for simulation: indexed segments, conflicts, adjacency and routes. */
 export interface Link {
@@ -14,7 +14,7 @@ export interface LaneSeg {
   i: number
   id: string
   path: Path
-  level: [number, number]
+  zAt: (s: number) => number
   speed: number
   width: number
   out: ConnSeg[]
@@ -26,7 +26,7 @@ export interface ConnSeg {
   i: number
   id: string
   path: Path
-  level: [number, number]
+  zAt: (s: number) => number
   speed: number
   from: LaneSeg
   to: LaneSeg
@@ -56,6 +56,10 @@ export interface Network {
 }
 
 const CHANGE_COST = 100
+/** The tail of a car turning off is not clear until a little after its path is, m. */
+const SWING = 1.5
+/** Lanes must run side by side at least this far, m, for a car to change between them. */
+const MIN_SHARED = 21
 
 function alongside(a: LaneSeg, b: LaneSeg): [number, number] | undefined {
   let range: [number, number] | undefined
@@ -68,6 +72,17 @@ function alongside(a: LaneSeg, b: LaneSeg): [number, number] | undefined {
   return range
 }
 
+/** Bridge level as a function of distance along a lane. */
+export function levels(l: Pick<Lane, 'level' | 'levels'>, path: Path): (s: number) => number {
+  const { level: [a, b], levels: z } = l
+  if (!z) return a === b ? () => a : (s) => a + ((b - a) * Math.max(0, Math.min(path.length, s))) / path.length
+  return (s) => {
+    let i = 0
+    while (i < z.length - 1 && path.cum[i + 1] <= s) i++
+    return z[i]
+  }
+}
+
 export function buildNetwork(graph: LaneGraph): Network {
   const segs: Seg[] = []
   const lanes = new Map<string, LaneSeg>()
@@ -78,8 +93,9 @@ export function buildNetwork(graph: LaneGraph): Network {
     return l
   }
   for (const l of graph.lanes) {
+    const path = new Path(l.pts)
     const seg: LaneSeg = {
-      kind: 'lane', i: segs.length, id: l.id, path: new Path(l.pts), level: l.level,
+      kind: 'lane', i: segs.length, id: l.id, path, zAt: levels(l, path),
       speed: l.speed, width: l.width, out: [], sides: [],
     }
     segs.push(seg)
@@ -90,7 +106,7 @@ export function buildNetwork(graph: LaneGraph): Network {
       const other = l[side]
       if (!other) continue
       const range = alongside(lane(l.id), lane(other))
-      if (range) lane(l.id).sides.push({ side, lane: lane(other), range })
+      if (range && range[1] - range[0] > MIN_SHARED) lane(l.id).sides.push({ side, lane: lane(other), range })
     }
   }
   for (const c of graph.connectors) {
@@ -98,7 +114,7 @@ export function buildNetwork(graph: LaneGraph): Network {
     const signal = control.kind === 'signal' ? graph.signals.find((s) => s.id === control.signal) : undefined
     if (control.kind === 'signal' && !signal) throw new Error(`Unknown signal on "${c.id}"`)
     const seg: ConnSeg = {
-      kind: 'conn', i: segs.length, id: c.id, path: new Path(c.pts), level: [c.level, c.level],
+      kind: 'conn', i: segs.length, id: c.id, path: new Path(c.pts), zAt: () => c.level,
       speed: c.speed, from: lane(c.from), to: lane(c.to), control, signal, crossings: [], siblings: [],
     }
     segs.push(seg)
@@ -107,14 +123,14 @@ export function buildNetwork(graph: LaneGraph): Network {
   }
 
   const conflicts = findConflicts(
-    [...conns.values()].map((c) => ({ id: c.id, path: c.path, from: c.from.id, to: c.to.id, level: c.level[0] })),
+    [...conns.values()].map((c) => ({ id: c.id, path: c.path, from: c.from.id, to: c.to.id, level: c.zAt(0) })),
   )
   for (const k of conflicts) {
     const a = conns.get(k.a)!
     const b = conns.get(k.b)!
     if (k.kind === 'diverge') {
-      a.siblings.push({ other: b, until: k.bRange[1] })
-      b.siblings.push({ other: a, until: k.aRange[1] })
+      a.siblings.push({ other: b, until: k.bRange[1] + SWING })
+      b.siblings.push({ other: a, until: k.aRange[1] + SWING })
     } else {
       a.crossings.push({ other: b, mine: k.aRange, theirs: k.bRange })
       b.crossings.push({ other: a, mine: k.bRange, theirs: k.aRange })

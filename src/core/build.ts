@@ -1,5 +1,6 @@
 import { Path, curve, rad, wrap, type Pose, type Vec } from './geometry'
 import { CLEARANCE, LEVEL_GAP } from './conflicts'
+import { levels } from './network'
 import type { Connector, ControlRule, Lane, LaneGraph, Phase } from './graph'
 
 export const LANE_WIDTH = 3.6
@@ -48,10 +49,11 @@ export class GraphBuilder {
 export function strayOverlaps(g: LaneGraph): [string, string][] {
   const out: [string, string][] = []
   const items = [
-    ...g.lanes.map((l) => ({ id: l.id, path: new Path(l.pts), level: l.level, joins: [] as string[] })),
-    ...g.connectors.map((c) => ({
-      id: c.id, path: new Path(c.pts), level: [c.level, c.level] as [number, number], joins: [c.from, c.to],
-    })),
+    ...g.lanes.map((l) => {
+      const path = new Path(l.pts)
+      return { id: l.id, path, z: levels(l, path), joins: [] as string[] }
+    }),
+    ...g.connectors.map((c) => ({ id: c.id, path: new Path(c.pts), z: () => c.level, joins: [c.from, c.to] })),
   ]
   for (let i = 0; i < g.lanes.length; i++) {
     for (let j = i + 1; j < items.length; j++) {
@@ -61,9 +63,7 @@ export function strayOverlaps(g: LaneGraph): [string, string][] {
       for (let k = 0; k <= n; k++) {
         const s = (b.path.length * k) / n
         const { s: t, d } = a.path.project(b.path.at(s))
-        const za = a.level[0] + ((a.level[1] - a.level[0]) * t) / a.path.length
-        const zb = b.level[0] + ((b.level[1] - b.level[0]) * s) / b.path.length
-        if (d < CLEARANCE && Math.abs(za - zb) < LEVEL_GAP) {
+        if (d < CLEARANCE && Math.abs(a.z(t) - b.z(s)) < LEVEL_GAP) {
           out.push([a.id, b.id])
           break
         }

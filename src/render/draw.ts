@@ -1,6 +1,6 @@
 import { lightAt } from '../core/graph'
 import { wrap, type Vec } from '../core/geometry'
-import type { ConnSeg, LaneSeg, Network, Seg } from '../core/network'
+import type { ConnSeg, LaneSeg, Network } from '../core/network'
 import type { Sim } from '../sim/sim'
 
 export interface View { x: number; y: number; scale: number } // world centre, pixels per metre
@@ -15,10 +15,25 @@ export type Body = ReturnType<Sim['body']> & { v: number }
 export const snapshot = (sim: Sim) => new Map(sim.vehicles.map((v) => [v.id, { ...sim.body(v), v: v.v } as Body]))
 
 interface Junction { hull: Vec[]; level: number }
-export interface Scene { net: Network; junctions: Junction[]; levels: number[] }
+export interface Scene { net: Network; junctions: Junction[]; levels: number[]; runs: Run[] }
 
-/** Drawing layer. Ramps are drawn with the level they climb from. */
-const top = (s: Seg) => Math.floor(Math.min(...s.level))
+interface Run { lane: LaneSeg; from: number; to: number; level: number; pts: Vec[] }
+
+/** A lane split where it changes drawing layer. Ramps are drawn with the level they climb from. */
+function runsOf(lane: LaneSeg): Run[] {
+  const out: Run[] = []
+  const n = Math.max(1, Math.ceil(lane.path.length / 2))
+  for (let i = 0; i < n; i++) {
+    const [a, b] = [i, i + 1].map((k) => (lane.path.length * k) / n)
+    const level = Math.floor(lane.zAt((a + b) / 2))
+    const last = out[out.length - 1]
+    if (last?.level === level) last.to = b
+    else out.push({ lane, from: a, to: b, level, pts: [] })
+  }
+  for (const r of out) r.pts = offset(lane, 0, r.from, r.to)
+  return out
+}
+const layer = (s: ConnSeg) => Math.floor(s.zAt(0))
 
 export function makeScene(net: Network): Scene {
   // Connectors that touch the same lane or cross each other share one patch of pavement.
@@ -38,12 +53,18 @@ export function makeScene(net: Network): Scene {
       for (const w of [-1.8, 1.8]) pts.push({ x: p.x - Math.sin(p.h) * w, y: p.y + Math.cos(p.h) * w })
     }
   }
+  const runs = [...net.lanes.values()].flatMap(runsOf)
   return {
     net,
-    junctions: [...corners].map(([c, pts]) => ({ hull: hull(pts), level: top(c) })),
-    levels: [...new Set(net.segs.map(top))].sort((a, b) => a - b),
+    runs,
+    // Only compact junctions are one patch of pavement; ramps and gores are drawn by their paths.
+    junctions: [...corners].filter(([, pts]) => span(pts) < 85).map(([c, pts]) => ({ hull: hull(pts), level: layer(c) })),
+    levels: [...new Set([...runs.map((r) => r.level), ...conns.map(layer)])].sort((a, b) => a - b),
   }
 }
+
+const span = (pts: Vec[]) =>
+  Math.max(...['x' as const, 'y' as const].map((k) => Math.max(...pts.map((p) => p[k])) - Math.min(...pts.map((p) => p[k]))))
 
 function hull(pts: Vec[]): Vec[] {
   const p = [...pts].sort((a, b) => a.x - b.x || a.y - b.y)
@@ -72,7 +93,7 @@ export function fitView(net: Network, w: number, h: number): View {
   return { x: (x0 + x1) / 2, y: (y0 + y1) / 2, scale: Math.min(w / (x1 - x0 + 2 * pad), h / (y1 - y0 + 2 * pad)) }
 }
 
-export interface DrawOptions { conflicts: boolean; blend: number; before: Map<number, Body>; after: Map<number, Body> }
+export interface DrawOptions { conflicts: boolean; highlight?: string[]; blend: number; before: Map<number, Body>; after: Map<number, Body> }
 
 export function draw(ctx: CanvasRenderingContext2D, scene: Scene, sim: Sim, view: View, w: number, h: number, dpr: number, o: DrawOptions) {
   const { net } = scene
@@ -97,13 +118,13 @@ export function draw(ctx: CanvasRenderingContext2D, scene: Scene, sim: Sim, view
   }
 
   scene.levels.forEach((level, n) => {
-    const lanes = [...net.lanes.values()].filter((l) => top(l) === level)
-    const conns = [...net.conns.values()].filter((c) => top(c) === level)
+    const runs = scene.runs.filter((r) => r.level === level)
+    const conns = [...net.conns.values()].filter((c) => layer(c) === level)
     const patches = scene.junctions.filter((j) => j.level === level)
     if (n > 0) {
       // A bridge: soft shadow, then a parapet around the deck.
-      for (const l of lanes) stroke(l.path.pts, 7.4, 'rgba(30,38,34,0.28)')
-      for (const l of lanes) stroke(l.path.pts, 5.2, '#c9cec4')
+      for (const r of runs) stroke(r.pts, 7.4, 'rgba(30,38,34,0.28)')
+      for (const r of runs) stroke(r.pts, 5.2, '#c9cec4')
     }
     const road = n > 0 ? COLORS.deck : COLORS.road
     for (const j of patches) {
@@ -111,9 +132,11 @@ export function draw(ctx: CanvasRenderingContext2D, scene: Scene, sim: Sim, view
       ctx.fillStyle = road
       ctx.fill()
     }
-    for (const s of [...lanes, ...conns]) stroke(s.path.pts, 3.8, road)
-    for (const l of lanes) markings(ctx, net, l, stroke)
-    for (const l of lanes) control(ctx, sim, l)
+    for (const r of runs) stroke(r.pts, 3.8, road)
+    for (const c of conns) stroke(c.path.pts, 3.8, road)
+    for (const r of runs) if (o.highlight?.includes(r.lane.id)) stroke(r.pts, 3.5, '#8a7328')
+    for (const r of runs) markings(ctx, net, r, stroke)
+    for (const r of runs) if (r.to === r.lane.path.length) control(ctx, sim, r.lane)
     const next = scene.levels[n + 1] ?? Infinity
     for (const [id, b] of o.after) {
       if (b.level >= level + (n ? -0.5 : -9) && b.level < next - 0.5) car(ctx, b, o.before.get(id), o.blend)
@@ -144,20 +167,25 @@ function offset(l: LaneSeg, d: number, from = 0, to = l.path.length): Vec[] {
   })
 }
 
-function markings(ctx: CanvasRenderingContext2D, net: Network, l: LaneSeg, stroke: (p: Vec[], w: number, c: string, d?: number[]) => void) {
+function markings(ctx: CanvasRenderingContext2D, net: Network, run: Run, stroke: (p: Vec[], w: number, c: string, d?: number[]) => void) {
+  const { lane: l, from, to } = run
   const side = (s: 'left' | 'right') => l.sides.filter((q) => q.side === s)
   for (const q of side('right')) {
     // Solid near a stop line, dashed elsewhere.
     const solid = l.out.length ? Math.max(q.range[0], q.range[1] - 25) : q.range[1]
-    stroke(offset(l, -1.8, q.range[0], solid), 0.16, COLORS.edge, [3, 6])
-    if (solid < q.range[1]) stroke(offset(l, -1.8, solid, q.range[1]), 0.16, COLORS.edge)
+    const line = (a: number, b: number, dash?: number[]) => {
+      const [p, r] = [Math.max(a, from), Math.min(b, to)]
+      if (p < r) stroke(offset(l, -1.8, p, r), 0.16, COLORS.edge, dash)
+    }
+    line(q.range[0], solid, [3, 6])
+    line(solid, q.range[1])
   }
-  if (!side('left').length) stroke(offset(l, 1.7), 0.16, COLORS.yellow)
-  if (!side('right').length && ![...net.lanes.values()].some((o) => o.sides.some((q) => q.lane === l && q.side === 'left'))) stroke(offset(l, -1.7), 0.16, COLORS.edge)
+  if (!side('left').length) stroke(offset(l, 1.7, from, to), 0.16, COLORS.yellow)
+  if (!side('right').length && ![...net.lanes.values()].some((o) => o.sides.some((q) => q.lane === l && q.side === 'left'))) stroke(offset(l, -1.7, from, to), 0.16, COLORS.edge)
   ctx.setLineDash([])
 
   // Turn arrows before the stop line.
-  if (!l.out.length || l.path.length < 25) return
+  if (!l.out.length || l.path.length < 25 || to < l.path.length) return
   const base = l.path.at(l.path.length - 12)
   ctx.save()
   ctx.translate(base.x, base.y)
@@ -245,6 +273,7 @@ function labels(ctx: CanvasRenderingContext2D, net: Network, view: View, w: numb
   ctx.textAlign = 'center'
   ctx.textBaseline = 'middle'
   const M = 18
+  const placed: [number, number, number][] = []
   for (const [leg, lanes] of Object.entries(net.entries)) {
     const kerb = lanes[lanes.length - 1]
     const half = ctx.measureText(leg).width / 2 + 9
@@ -256,6 +285,8 @@ function labels(ctx: CanvasRenderingContext2D, net: Network, view: View, w: numb
       const y = h / 2 - (p.y - Math.cos(p.h) * out - view.y) * view.scale
       if (x < half + M || x > w - half - M || y < M + 12 || y > h - M - 12) continue
       if (x + half > w - 160 && y > h - 72) continue // zoom buttons
+      if (placed.some(([px, py, ph]) => Math.abs(px - x) < ph + half + 4 && Math.abs(py - y) < 28)) continue
+      placed.push([x, y, half])
       ctx.fillStyle = '#ffffff'
       ctx.beginPath()
       ctx.roundRect(x - half, y - 12, half * 2, 24, 5)

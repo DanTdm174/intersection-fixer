@@ -9,6 +9,8 @@ export interface Lane {
   pts: Vec[]
   /** Bridge level at the start and end. Ramps go from one level to another. */
   level: [number, number]
+  /** Level at each point, for roads that cross a bridge part-way along. Overrides `level`. */
+  levels?: number[]
   speed: number // m/s
   width: number
   /** Neighbour in the same direction that a driver may change into. */

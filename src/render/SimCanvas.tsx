@@ -12,17 +12,20 @@ interface Props {
   conflicts: boolean
   until: number
   onMetrics: (m: Metrics) => void
+  /** The view refits when this changes, and holds still through edits. */
+  viewKey: string
+  highlight?: string[]
 }
 
 /** Advances the simulation in fixed steps and draws it, blending between steps for smooth motion. */
-export function SimCanvas({ net, sim, playing, speed, conflicts, until, onMetrics }: Props) {
+export function SimCanvas({ net, sim, playing, speed, conflicts, until, onMetrics, viewKey, highlight }: Props) {
   const canvas = useRef<HTMLCanvasElement>(null)
   const view = useRef<View | null>(null)
-  const live = useRef({ playing, speed, conflicts, onMetrics })
-  live.current = { playing, speed, conflicts, onMetrics }
+  const live = useRef({ playing, speed, conflicts, onMetrics, highlight })
+  live.current = { playing, speed, conflicts, onMetrics, highlight }
   const scene = useMemo(() => makeScene(net), [net])
 
-  useEffect(() => { view.current = null }, [net])
+  useEffect(() => { view.current = null }, [viewKey])
 
   useEffect(() => {
     const el = canvas.current!
@@ -34,7 +37,7 @@ export function SimCanvas({ net, sim, playing, speed, conflicts, until, onMetric
     let told = -1
     let frame = 0
     const tick = (now: number) => {
-      const { playing, speed, conflicts, onMetrics } = live.current
+      const { playing, speed, conflicts, onMetrics, highlight } = live.current
       if (playing && sim.time < until) owed += Math.min(0.1, (now - last) / 1000) * speed
       last = now
       while (owed >= DT) {
@@ -55,7 +58,7 @@ export function SimCanvas({ net, sim, playing, speed, conflicts, until, onMetric
           el.height = Math.round(h * dpr)
         }
         view.current ??= fitView(net, w, h)
-        draw(ctx, scene, sim, view.current, w, h, dpr, { conflicts, blend: owed / DT, before, after })
+        draw(ctx, scene, sim, view.current, w, h, dpr, { conflicts, highlight, blend: owed / DT, before, after })
       }
       frame = requestAnimationFrame(tick)
     }

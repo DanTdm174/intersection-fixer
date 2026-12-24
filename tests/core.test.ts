@@ -34,12 +34,13 @@ describe('conflict points', () => {
   test('nothing on the freeway conflicts with the bridge above it', () => {
     const net = buildNetwork(sites.find((s) => s.id === 'diamond')!.graph)
     expect(net.conflicts.length).toBeGreaterThan(0)
-    for (const k of net.conflicts) expect(net.conns.get(k.a)!.level).toEqual(net.conns.get(k.b)!.level)
+    for (const k of net.conflicts) expect(net.conns.get(k.a)!.zAt(0)).toEqual(net.conns.get(k.b)!.zAt(0))
     // The freeway physically passes under the bridge lanes.
     const under = net.lanes.get('w.fwy0')!
     const over = net.lanes.get('w.link0')!
-    expect(under.path.project(over.path.at(over.path.length / 2 - 10)).d).toBeLessThan(3)
-    expect(under.level).not.toEqual(over.level)
+    const { s, d } = under.path.project(over.path.at(over.path.length / 2 - 10))
+    expect(d).toBeLessThan(3)
+    expect(under.zAt(s)).not.toEqual(over.zAt(over.path.length / 2))
   })
 })
 

@@ -13,7 +13,7 @@ const CHANGE_MIN = 12 // shortest distance over which a lane change completes
 const NEAR_MISS_TTC = 1.5
 
 /** A right to pass through a connector. Earlier claims always go first wherever paths conflict. */
-interface Claim { veh: Vehicle; conn: ConnSeg; order: number; start: number }
+interface Claim { veh: Vehicle; conn: ConnSeg; order: number; start: number; finishing: boolean }
 
 export interface Vehicle {
   id: number
@@ -245,7 +245,7 @@ export class Sim {
   /** On yellow or red, anyone who can still stop before the line gives up the claim. */
   private releaseClaims() {
     for (const v of this.vehicles) {
-      const k = v.claims.findIndex((c) => c.start > v.odo && c.conn.signal && this.rank(c.conn) === 0)
+      const k = v.claims.findIndex((c) => c.start > v.odo && !c.finishing && c.conn.signal && this.rank(c.conn) === 0)
       if (k < 0) continue
       const { conn, start } = v.claims[k]
       const room = start - v.odo - STOP_SHORT
@@ -282,7 +282,7 @@ export class Sim {
           v.waiting += DT
           break
         }
-        const claim = { veh: v, conn, order: this.order++, start: v.odo + d }
+        const claim = { veh: v, conn, order: this.order++, start: v.odo + d, finishing: this.mayFinish(conn, d) }
         v.claims.push(claim)
         this.active[conn.i].push(claim)
         v.stoppedAt = undefined
@@ -291,8 +291,15 @@ export class Sim {
     }
   }
 
+  /** A driver who waited at the line to turn across traffic may complete the turn on yellow. */
+  private mayFinish(conn: ConnSeg, d: number): boolean {
+    if (d > STOP_SHORT + 1 || !conn.signal?.phases.some((p) => p.permissive?.includes(conn.id))) return false
+    const { light, left } = this.light(conn)!
+    return light === 'yellow' && left > 1.6
+  }
+
   private mayGo(v: Vehicle, conn: ConnSeg, d: number): boolean {
-    const rank = this.rank(conn)
+    const rank = this.mayFinish(conn, d) ? 2 : this.rank(conn)
     if (rank === 0) return false
     if (!this.firstInLine(v, conn)) return false
 
@@ -306,6 +313,7 @@ export class Sim {
     for (const x of conn.crossings) {
       // Whoever already holds a conflicting claim must be out of the way by the time I get there.
       for (const c of this.active[x.other.i]) {
+        if (c.veh === v) continue // my own rear, still leaving the last junction
         const left = c.start + x.theirs[1] + c.veh.length - c.veh.odo
         if (left <= 0) continue
         const clear = travelTime(left, c.veh.v, c.veh.driver.accel, x.other.speed)
@@ -314,7 +322,9 @@ export class Sim {
       const theirRank = this.rank(x.other)
       if (theirRank < rank) continue
       for (const o of this.approaching[x.other.i]) {
-        if (o.veh === v || o.veh.exitFull) continue
+        if (o.veh === v || o.veh.exitFull || this.isBoxedIn(o.veh, x.other, rank)) continue
+        // After a long stand-off at signs, someone gets waved through.
+        if (conn.control.kind !== 'signal' && v.waiting > 20 && o.veh.v < 0.5) continue
         if (theirRank === rank) {
           // Equals go in order of arrival at the stop line.
           if (o.veh.stoppedAt !== undefined && v.stoppedAt !== undefined && o.veh.stoppedAt < v.stoppedAt) {
@@ -330,6 +340,17 @@ export class Sim {
     }
     if (!isRoom) v.exitFull = true
     return isRoom
+  }
+
+  /** Stuck behind a car that is itself waiting to give way, so no threat to anyone. */
+  private isBoxedIn(v: Vehicle, conn: ConnSeg, rank: number): boolean {
+    if (v.v > 0.5 || v.seg !== conn.from) return false
+    for (const q of this.slots[v.seg.i]) {
+      if (q.s <= v.s || q.veh.claims.some((c) => c.conn.from === conn.from)) continue
+      const next = this.nextLine(q.veh)
+      if (q.veh.v < 0.5 && (!next || next.d < 6) && (!next || this.rank(next.conn) <= rank)) return true
+    }
+    return false
   }
 
   private firstInLine(v: Vehicle, conn: ConnSeg): boolean {
@@ -453,7 +474,7 @@ export class Sim {
         const room = mine.start + x.mine[0] - v.odo
         if (v.odo - mine.start - v.length > x.mine[1]) continue
         for (const c of this.active[x.other.i]) {
-          if (c.order > mine.order) continue
+          if (c.order > mine.order || c.veh === v) continue
           const theirs = c.veh.odo - c.start
           if (theirs - c.veh.length > x.theirs[1]) continue
           if (room < -0.5) this.faults.push(`${this.time.toFixed(1)} s: ${v.id} is inside a conflict held by ${c.veh.id}`)
@@ -485,12 +506,15 @@ export class Sim {
 
   /** Last point to wait for a needed gap. Staggered by side so swapping cars never sit abreast. */
   private changeBy(v: Vehicle, link: Link): number {
-    const wait = link.range[1] - CHANGE_MIN - 4 - (link.side === 'left' ? 10 : 0)
+    const [from, to] = link.range
+    // Never before there is a lane alongside to move into.
+    const first = from + v.length + 1.5
+    const wait = Math.max(first, to - CHANGE_MIN - 4 - (link.side === 'left' && to - from > 60 ? 10 : 0))
     const after = this.plan(v, link.lane)
     if (after?.do !== 'change') return wait
     // Leave room to finish this change before the next one is due.
     const { path } = link.lane
-    return Math.min(wait, path.project(path.at(this.changeBy(v, after.link))).s - path.length + link.range[1] - CHANGE_MIN - 4)
+    return Math.max(first, Math.min(wait, path.project(path.at(this.changeBy(v, after.link))).s - path.length + to - CHANGE_MIN - 4))
   }
 
   private changeLanes() {
@@ -522,6 +546,15 @@ export class Sim {
     const list = this.slots[lane.i]
     let behind: Slot | undefined
     for (const q of list) if (q.veh !== v && q.s <= s) behind = q
+    if (!behind) {
+      // Someone may be coming out of the junction into this lane.
+      for (const claims of this.incoming(lane)) {
+        for (const c of claims) {
+          const at = c.veh.odo - c.start - c.conn.path.length
+          if (c.veh !== v && at < 0 && (!behind || at > behind.s)) behind = { veh: c.veh, s: at }
+        }
+      }
+    }
     const safe = needed ? -4 : -2.5
     if (lead && lead.gap < 1) return false
     const mine = this.follow(v, lead, this.limit(v, lane))
@@ -533,7 +566,7 @@ export class Sim {
       if (gap < 1) return false
       theirs = this.follow(behind.veh, { veh: v, gap }, this.limit(behind.veh, lane))
       if (theirs < safe) return false
-      theirsNow = this.follow(behind.veh, this.leader(behind.veh, lane, behind.s), this.limit(behind.veh, lane))
+      theirsNow = this.follow(behind.veh, behind.s < 0 ? this.leader(behind.veh) : this.leader(behind.veh, lane, behind.s), this.limit(behind.veh, lane))
     }
     if (!needed) {
       const now = this.follow(v, this.leader(v))
@@ -545,7 +578,18 @@ export class Sim {
     v.s = s
     v.trail = []
     this.insert(lane, { veh: v, s })
+    this.yieldPlace(v, lane, lane.path.length - s)
     return true
+  }
+
+  /** Cars now queued behind a car that merged in front of them may no longer go first at the line. */
+  private yieldPlace(v: Vehicle, lane: LaneSeg, d: number) {
+    for (const conn of lane.out) {
+      for (const c of [...this.active[conn.i]]) {
+        if (c.veh === v || c.start - c.veh.odo <= d) continue
+        for (const lost of c.veh.claims.splice(c.veh.claims.indexOf(c))) this.drop(lost)
+      }
+    }
   }
 
   /** The driver behind a merging car eases off, within comfort, to open a gap. */
@@ -575,7 +619,7 @@ export class Sim {
       v.s += dx
       v.odo += dx
       v.delay += DT * Math.max(0, 1 - v.v / free)
-      if (v.change && (v.change.done += dx) >= v.change.total) v.change = undefined
+      if (v.change && (v.change.done += dx) >= v.change.total - 0.5) v.change = undefined
       let gone = false
       while (v.s >= v.seg.path.length) {
         let next: Seg
@@ -640,12 +684,11 @@ export class Sim {
     const f = this.poseAt(v, 0)
     const r = this.poseAt(v, v.length)
     const h = Math.atan2(f.y - r.y, f.x - r.x)
-    const [z0, z1] = v.seg.level
     return {
       x: (f.x + r.x) / 2, y: (f.y + r.y) / 2,
       h: Number.isFinite(h) ? wrap(h) : f.h,
       len: v.length, wid: CAR_WIDTH,
-      level: z0 + ((z1 - z0) * v.s) / v.seg.path.length,
+      level: v.seg.zAt(v.s),
     }
   }
 }
