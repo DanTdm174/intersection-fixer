@@ -64,20 +64,23 @@ current layout. "Better" and "worse" need a change of at least 1 second per vehi
 
 A car must claim its connector before it passes the stop line. It gets the claim if its control rule
 allows it, the gap is long enough and the exit has room. Where two paths conflict, the earlier claim
-always goes first. Nobody enters a full loop, and a driver stuck at a sign for most of a minute is let in.
+always goes first. Nobody enters a full loop. A driver stuck at a sign for most of a minute is let in, and so is
+one who has missed every gap at a signal for two minutes. Streams into a full road take turns, and drivers make
+room for a car stuck between lanes. A ramp with a freeway lane to itself joins without yielding.
 
 ## How often it fails
 
-Tested on 100 real junctions picked by a random draw ([how, and full results](tests/fifty/README.md)):
+Tested on 130 real junctions picked by a random draw ([how, and full results](tests/fifty/README.md)):
 
 | | Fail |
 |---|---|
-| Signals, stop signs, existing roundabouts, five or more legs | 6 of 70 (9%) |
-| Freeway ramp junctions | 18 of 30 (60%) |
+| Signals, stop signs, existing roundabouts, five or more legs | 3 of 70 (4%) |
+| Freeway ramp junctions the code was tuned on | 8 of 30 (27%) |
+| Freeway ramp junctions it had never seen | **10 of 30 (33%)** |
 
 A site fails if cars overlap, run a red light, freeze or never leave, in the current layout or in any redesign
-offered. The code was tuned on these sites, so expect new ones to do somewhat worse. The app checks for overlapping
-and frozen cars in every run. If it finds any, it says not to trust the numbers and does not rank that layout.
+offered. The third row is the one to expect at a new ramp. The 70 other junctions were also tuned on, so expect new
+ones to do somewhat worse. The app checks for overlapping and frozen cars in every run. If it finds any, it says not to trust the numbers and does not rank that layout.
 
 ## Deploy
 
@@ -87,7 +90,7 @@ public even when the repository is private.
 
 ## Limits
 
-- Ramp meters and longer merge lanes made no clear difference at the saved interchanges. Merging breakdowns were not calibrated against real freeways, so the simulator may understate what they do.
+- Ramp meters made no clear difference at the saved Grinnell interchange, and longer merge lanes only a small one. Merging breakdowns were not calibrated against real freeways, so the simulator may understate what they do.
 - Left turns across three lanes or more are assumed to have their own arrow.
 - Cars only: no trucks, pedestrians or bikes. No right turn on red. Fixed-time signals.
 - IDM drivers avoid crashes by design, so near misses only compare designs. They do not predict crashes.

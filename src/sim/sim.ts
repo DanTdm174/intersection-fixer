@@ -11,6 +11,8 @@ const LOOKAHEAD = 150
 const STOP_SHORT = 0.8 // where drivers stop, before the line
 const CHANGE_MIN = 12 // shortest distance over which a lane change completes
 const NEAR_MISS_TTC = 1.5
+const STUCK = 20 // s a stopped car waits for a gap before others stop to let it over
+const SHORTEST = 12 // m, a road that holds at least one car clear of both junctions
 
 /** A right to pass through a connector. Earlier claims always go first wherever paths conflict. */
 interface Claim { veh: Vehicle; conn: ConnSeg; order: number; start: number; finishing: boolean }
@@ -39,6 +41,9 @@ export interface Vehicle {
   /** Turned away at the line only because the exit is full. */
   exitFull: boolean
   waiting: number
+  /** Seconds at the line with the right to go but no room beyond it, and how long others have held back since. */
+  shutOut: number
+  held: number
 }
 
 interface Slot { veh: Vehicle; s: number }
@@ -181,7 +186,7 @@ export class Sim {
     this.vehicles.push({
       id: a.id, origin: a.origin, dest: a.dest, length: a.length, driver: a.driver,
       seg: best.lane, s: a.length, v: best.v, a: 0, odo: 0, delay: this.time - a.time,
-      claims: [], trail: [], lastChange: -99, exitFull: false, waiting: 0,
+      claims: [], trail: [], lastChange: -99, exitFull: false, waiting: 0, shutOut: 0, held: 0,
     })
     return true
   }
@@ -288,13 +293,14 @@ export class Sim {
         if (d > (v.v * v.v) / (2 * COMFORT_BRAKE) + v.v + 5) break
         if (!this.mayGo(v, conn, d)) {
           v.waiting += DT
+          if (this.hasTurn(v) && this.rank(conn) > 0 && (v.held += DT) >= 20) v.shutOut = v.held = 0
           break
         }
         const claim = { veh: v, conn, order: this.order++, start: v.odo + d, finishing: this.mayFinish(conn, d) }
         v.claims.push(claim)
         this.active[conn.i].push(claim)
         v.stoppedAt = undefined
-        v.waiting = 0
+        v.waiting = v.shutOut = v.held = 0
       }
     }
   }
@@ -334,7 +340,7 @@ export class Sim {
       }
       const theirRank = this.rank(x.other)
       // Someone stuck at a sign for most of a minute is let in by drivers who can still slow down gently.
-      if (theirRank && theirRank < rank && this.approaching[x.other.i].some((o) => o.d < STOP_SHORT + 1 && !o.veh.exitFull && this.isLetIn(o.veh, x.other))) return false
+      if (!letIn && theirRank && theirRank <= rank && this.approaching[x.other.i].some((o) => o.d < STOP_SHORT + 1 && !o.veh.exitFull && this.isLetIn(o.veh, x.other))) return false
       if (theirRank < rank) continue
       for (const o of this.approaching[x.other.i]) {
         if (o.veh === v || o.veh.exitFull || this.isBoxedIn(o.veh, x.other, rank)) continue
@@ -354,8 +360,14 @@ export class Sim {
         if (theirs < into(x.mine[1] + v.length) + patience) return false
       }
     }
-    if (!isRoom) v.exitFull = true
-    return isRoom
+    if (!isRoom) {
+      v.exitFull = true
+      if (d < STOP_SHORT + 1) v.shutOut += DT
+      return false
+    }
+    // Streams into a full road take turns: whoever keeps missing out at the line goes next.
+    return !this.feeding(conn.to).some((c) => c !== conn && (this.rank(c) > 0 || c.signal === conn.signal) && this.approaching[c.i].some((o) =>
+      o.d < STOP_SHORT + 1 && this.hasTurn(o.veh) && o.veh.shutOut > v.shutOut))
   }
 
   /** Stuck behind a car that is itself waiting to give way, so no threat to anyone. */
@@ -393,9 +405,15 @@ export class Sim {
     }
   }
 
-  /** Never enter a junction without somewhere to stop beyond it. */
-  /** For the last 15 s of every minute spent waiting at a sign. The limit keeps priority traffic moving if it does not help. */
-  private isLetIn = (v: Vehicle, conn: ConnSeg) => conn.control.kind !== 'signal' && v.v < 0.5 && v.waiting % 60 > 45
+  /**
+   * For the last 15 s of every minute spent waiting at a sign; the limit keeps priority traffic moving if it does
+   * not help. At a signal, once a turn across traffic has missed every gap for two minutes.
+   */
+  private isLetIn = (v: Vehicle, conn: ConnSeg) =>
+    v.v < 0.5 && (conn.control.kind === 'signal' ? v.waiting > 120 && this.light(conn)!.light === 'permissive' : v.waiting % 60 > 45)
+
+  /** The limit keeps a driver who is blocked by something else as well from holding everyone up. */
+  private hasTurn = (v: Vehicle) => v.v < 0.5 && v.shutOut > 15
 
   /** Nobody joins a loop if that could leave every part of it full, each car waiting for the next to move. */
   private loopHasRoom(v: Vehicle, conn: ConnSeg): boolean {
@@ -410,13 +428,21 @@ export class Sim {
       && !this.incoming(l).some((list) => list.some((c) => c.veh !== v && c.start + c.conn.path.length > c.veh.odo && stays(c.veh, l))))
   }
 
+  /** Never enter a junction without somewhere to stop beyond it. */
   private exitHasRoom(v: Vehicle, conn: ConnSeg): boolean {
     if (!conn.crossings.length) return true
     let room = Infinity
     const last = this.slots[conn.to.i][0]
     if (last) room = last.s - last.veh.length + last.veh.v * 3
-    for (const l of conn.to.path.length < 40 ? [] : [conn.to]) {
-      for (const list of this.incoming(l)) {
+    // Where the road ends in a queue, count on everyone ahead stopping in it, however fast they move now.
+    const { length } = conn.to.path
+    const queues = length >= SHORTEST && conn.to.out.some((c) => c.control.kind !== 'free')
+    if (queues) {
+      const store = length - STOP_SHORT - this.slots[conn.to.i].reduce((t, q) => t + q.veh.length + q.veh.driver.gap, 0)
+      room = Math.min(room, last ? Math.max(store, last.s - last.veh.length) : store)
+    }
+    if (queues || length >= 40) {
+      for (const list of this.incoming(conn.to)) {
         for (const c of list) if (c.veh !== v && c.start + c.conn.path.length > c.veh.odo) room -= c.veh.length + c.veh.driver.gap
       }
     }
@@ -425,9 +451,12 @@ export class Sim {
 
   private into = new Map<LaneSeg, ConnSeg[]>()
   private incoming(l: LaneSeg): Claim[][] {
+    return this.feeding(l).map((c) => this.active[c.i])
+  }
+  private feeding(l: LaneSeg): ConnSeg[] {
     let conns = this.into.get(l)
     if (!conns) this.into.set(l, (conns = [...this.net.conns.values()].filter((c) => c.to === l)))
-    return conns.map((c) => this.active[c.i])
+    return conns
   }
 
   // ---- car following ----------------------------------------------------------------------------
@@ -497,7 +526,8 @@ export class Sim {
         if (!p || p.do === 'exit') break
         if (p.do === 'change') {
           // Halfway into this lane already: finish that change before waiting for the next one.
-          const by = v.change && seg === v.seg ? Math.max(this.changeBy(v, p.link), p.link.range[1] - CHANGE_MIN - 2) : this.changeBy(v, p.link)
+          const due = this.changeBy(v, p.link)
+          const by = v.change && seg === v.seg ? Math.max(due, Math.min(v.s + v.change.total - v.change.done + 1, p.link.range[1] - CHANGE_MIN - 2)) : due
           cap = Math.min(cap, speedToStop(v.v, by + d - seg.path.length))
           break
         }
@@ -621,6 +651,7 @@ export class Sim {
       if (mine - now + 0.3 * (theirs - theirsNow) < 0.3) return false
     }
     v.change = { from, done: 0, total }
+    if (needed) v.waiting = 0
     v.lastChange = this.time
     v.seg = lane
     v.s = s
@@ -649,11 +680,26 @@ export class Sim {
       const s = plan.link.lane.path.project(v.seg.path.at(v.s)).s
       let behind: Slot | undefined
       for (const q of this.slots[plan.link.lane.i]) if (q.s < s) behind = q
+      if (v.v < 0.3 && (v.waiting += DT) > STUCK) {
+        this.makeWay(v, plan.link.lane, s)
+        continue
+      }
       if (!behind) continue
       const gap = s - v.length - behind.s
       // Too close to help by stopping: carry on and let the merging car slot in behind.
       if (gap > 1.5) behind.veh.a = Math.min(behind.veh.a, Math.max(-2, idm(behind.veh.v, this.limit(behind.veh, plan.link.lane), gap, v.v, behind.veh.driver)))
     }
+  }
+
+  /** For a car stuck between lanes, the first driver who can still stop gently does, even one yet to reach this road. */
+  private makeWay(v: Vehicle, lane: LaneSeg, s: number) {
+    const line = this.slots[lane.i].filter((q) => q.s < s).map((q) => ({ veh: q.veh, gap: s - v.length - q.s }))
+    for (const conn of this.feeding(lane)) {
+      for (const c of this.active[conn.i]) if (c.veh.odo < c.start + conn.path.length) line.push({ veh: c.veh, gap: s - v.length + c.start + conn.path.length - c.veh.odo })
+    }
+    let best: { veh: Vehicle; gap: number } | undefined
+    for (const q of line) if (q.veh !== v && q.gap > 1.5 + (q.veh.v * q.veh.v) / 4 && (!best || q.gap < best.gap)) best = q
+    if (best) best.veh.a = Math.min(best.veh.a, Math.max(-2.5, idm(best.veh.v, this.limit(best.veh, lane), best.gap, 0, best.veh.driver)))
   }
 
   // ---- motion -----------------------------------------------------------------------------------

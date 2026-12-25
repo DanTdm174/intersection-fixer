@@ -12,9 +12,9 @@ import { makeArrivals, type DemandSpec } from '../src/sim/demand'
 import { MEASURED, RUNS, WARMUP, Watch, runOnce, sound } from '../src/sim/batch'
 import { Sim } from '../src/sim/sim'
 
-/** Two draws of fifty junctions, picked by rule, not by hand: see tests/fifty/README.md. */
+/** Two draws of fifty junctions and one of thirty ramps, picked by rule, not by hand: see tests/fifty/README.md. */
 export interface Pick { id: string; kind: string; city: string; lat: number; lon: number; of: number }
-const SETS = ['first', 'second']
+const SETS = ['first', 'second', 'third']
 /** Ids are unique within a set only, so they carry its name: "first/ramp-miami". */
 export const picks: Pick[] = SETS.flatMap((set) => (JSON.parse(readFileSync(`tests/fifty/${set}/sites.json`, 'utf8')) as Pick[]).map((p) => ({ ...p, id: `${set}/${p.id}` })))
 export const load = (id: string): OsmData => JSON.parse(gunzipSync(readFileSync(`tests/fifty/${id}.json.gz`)).toString())
@@ -85,33 +85,30 @@ export function check(p: Pick): Outcome {
  * own and refuse to rank those numbers. Remove a line when its site is fixed.
  */
 export const KNOWN: Record<string, string> = {
-  'first/ramp-albuquerque': 'timing',
   'first/ramp-huntsville': 'current',
   'first/ramp-miami': 'lanes',
-  'first/ramp-sacramento': 'timing',
   'first/ramp-seattle': 'current',
-  'first/ramp-tucson': 'current',
-  'first/ramp-washingtondc': 'current',
-  'first/signal-providence': 'current',
+  'first/ramp-tucson': 'lanes',
   'first/signal-seattle': 'current',
   'second/many-seattle': 'current',
-  'second/ramp-albuquerque': 'current',
-  'second/ramp-austin': 'current',
   'second/ramp-huntsville': 'current',
-  'second/ramp-memphis': 'current',
-  'second/ramp-orlando': 'current',
-  'second/ramp-philadelphia': 'current',
-  'second/ramp-sacramento': 'current',
-  'second/ramp-sanjose': 'current',
   'second/ramp-seattle': 'current',
   'second/ramp-washingtondc': 'current',
   'second/ring-albuquerque': 'current',
-  'second/signal-losangeles': 'rcut',
-  'second/signal-washingtondc': 'timing',
+  'third/ramp-albuquerque-1': 'current',
+  'third/ramp-dallas-1': 'current',
+  'third/ramp-denver-1': 'current',
+  'third/ramp-memphis-1': 'current',
+  'third/ramp-memphis-2': 'current',
+  'third/ramp-miami-1': 'current',
+  'third/ramp-providence-1': 'current',
+  'third/ramp-seattle-2': 'current',
+  'third/ramp-tucson-2': 'current',
+  'third/ramp-washingtondc-1': 'current',
 }
 
 /** Fails only in the long test, after the app's own 18 minutes are over, so the app gives no warning. */
-const UNSEEN = ['second/ramp-tucson']
+const UNSEEN = ['first/ramp-washingtondc']
 
 /** An eighth of the sites, so test files can run side by side. */
 export function checkPart(k: number) {

@@ -58,6 +58,9 @@ export class GraphBuilder {
   }
 }
 
+/** Level along a connector, if it changes. */
+export const connLevels = (c: Connector) => (c.levels ? levels({ level: [c.level, c.level], levels: c.levels }, new Path(c.pts)) : undefined)
+
 /** Connectors and lanes that would physically overlap without being joined or modelled as a conflict. */
 export function strayOverlaps(g: LaneGraph): [string, string][] {
   const out: [string, string][] = []
@@ -66,7 +69,7 @@ export function strayOverlaps(g: LaneGraph): [string, string][] {
       const path = new Path(l.pts)
       return { id: l.id, path, z: levels(l, path), joins: [] as string[] }
     }),
-    ...g.connectors.map((c) => ({ id: c.id, path: new Path(c.pts), z: () => c.level, joins: [c.from, c.to] })),
+    ...g.connectors.map((c) => ({ id: c.id, path: new Path(c.pts), z: connLevels(c) ?? (() => c.level), joins: [c.from, c.to] })),
   ]
   for (let i = 0; i < g.lanes.length; i++) {
     for (let j = i + 1; j < items.length; j++) {

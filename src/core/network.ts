@@ -125,13 +125,14 @@ export function buildNetwork(graph: LaneGraph): Network {
       kind: 'conn', i: segs.length, id: c.id, path: new Path(c.pts), zAt: () => c.level,
       speed: c.speed, from: lane(c.from), to: lane(c.to), control, signal, crossings: [], siblings: [],
     }
+    if (c.levels) seg.zAt = levels({ level: [c.level, c.level], levels: c.levels }, seg.path)
     segs.push(seg)
     conns.set(c.id, seg)
     seg.from.out.push(seg)
   }
 
   const conflicts = findConflicts(
-    [...conns.values()].map((c) => ({ id: c.id, path: c.path, from: c.from.id, to: c.to.id, level: c.zAt(0) })),
+    [...conns.values()].map((c) => ({ id: c.id, path: c.path, from: c.from.id, to: c.to.id, level: c.zAt(0), zAt: c.zAt })),
   )
   for (const k of conflicts) {
     const a = conns.get(k.a)!

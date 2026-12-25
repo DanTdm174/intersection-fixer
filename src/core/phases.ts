@@ -1,3 +1,4 @@
+import { connLevels } from './build'
 import { findConflicts } from './conflicts'
 import { Path, rad, wrap } from './geometry'
 import type { Connector, Phase } from './graph'
@@ -15,7 +16,7 @@ export interface Approaches {
 export function assumePhases(conns: Connector[], a: Approaches, arrowPhases = true): Phase[] {
   const info = new Map(conns.map((c) => [c.id, { from: a.road(c.from), lane: c.from, turn: a.turn(c) }]))
   const clash = new Set<string>()
-  for (const k of findConflicts(conns.map((c) => ({ id: c.id, path: new Path(c.pts), from: c.from, to: c.to, level: c.level })))) {
+  for (const k of findConflicts(conns.map((c) => ({ id: c.id, path: new Path(c.pts), from: c.from, to: c.to, level: c.level, zAt: connLevels(c) })))) {
     if (k.kind !== 'diverge') clash.add(`${k.a}|${k.b}`).add(`${k.b}|${k.a}`)
   }
   const left = [...new Set(conns.map((c) => a.road(c.from)))]
@@ -71,7 +72,7 @@ export function assumePhases(conns: Connector[], a: Approaches, arrowPhases = tr
 /** Lets every movement also run in any phase it does not clash with, then drops phases nobody needs. */
 export function compactPhases(conns: Connector[], phases: Phase[]): Phase[] {
   const clash = new Set<string>()
-  for (const k of findConflicts(conns.map((c) => ({ id: c.id, path: new Path(c.pts), from: c.from, to: c.to, level: c.level })))) {
+  for (const k of findConflicts(conns.map((c) => ({ id: c.id, path: new Path(c.pts), from: c.from, to: c.to, level: c.level, zAt: connLevels(c) })))) {
     if (k.kind !== 'diverge') clash.add(`${k.a}|${k.b}`).add(`${k.b}|${k.a}`)
   }
   const out = phases.map((p) => ({ ...p, go: [...p.go], permissive: [...(p.permissive ?? [])] }))

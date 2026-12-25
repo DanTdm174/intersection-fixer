@@ -32,6 +32,8 @@ export interface Connector {
   to: string
   pts: Vec[]
   level: number
+  /** Level at each point, for a path that passes over or under a road part-way along. Overrides `level`. */
+  levels?: number[]
   speed: number
   control: ControlRule
 }

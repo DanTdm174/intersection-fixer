@@ -13,6 +13,8 @@ export interface PathLike {
   from: string
   to: string
   level: number
+  /** Level along the path, where it changes. */
+  zAt?: (s: number) => number
 }
 
 export interface Conflict {
@@ -25,11 +27,11 @@ export interface Conflict {
   point: Vec
 }
 
-const sample = (p: Path) => {
+const sample = ({ path: p, level, zAt }: PathLike) => {
   const n = Math.max(2, Math.ceil(p.length / STEP))
   return Array.from({ length: n + 1 }, (_, i) => {
     const s = (p.length * i) / n
-    return { ...p.at(s), s }
+    return { ...p.at(s), s, z: zAt ? zAt(s) : level }
   })
 }
 
@@ -42,13 +44,13 @@ const bounds = (p: Path) => {
 /** Every conflict between same-level paths, found from geometry alone. */
 export function findConflicts(paths: PathLike[]): Conflict[] {
   const out: Conflict[] = []
-  const samples = paths.map((p) => sample(p.path))
+  const samples = paths.map(sample)
   const boxes = paths.map((p) => bounds(p.path))
   for (let i = 0; i < paths.length; i++) {
     for (let j = i + 1; j < paths.length; j++) {
       const A = paths[i]
       const B = paths[j]
-      if (Math.abs(A.level - B.level) >= LEVEL_GAP) continue
+      if (!A.zAt && !B.zAt && Math.abs(A.level - B.level) >= LEVEL_GAP) continue
       const [p, q] = [boxes[i], boxes[j]]
       if (p[0] - CLEARANCE > q[2] || q[0] - CLEARANCE > p[2] || p[1] - CLEARANCE > q[3] || q[1] - CLEARANCE > p[3]) continue
 
@@ -75,7 +77,7 @@ export function findConflicts(paths: PathLike[]): Conflict[] {
         let hit = false
         for (const sb of samples[j]) {
           const d = dist(sa, sb)
-          if (d >= CLEARANCE) continue
+          if (d >= CLEARANCE || Math.abs(sa.z - sb.z) >= LEVEL_GAP) continue
           hit = true
           if (!run) run = { a: [sa.s, sa.s], b: [sb.s, sb.s], d: Infinity, point: sa }
           run.a[1] = sa.s

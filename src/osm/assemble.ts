@@ -1,7 +1,7 @@
 import { GraphBuilder, LANE_WIDTH as W, cut } from '../core/build'
 import { CLEARANCE, LEVEL_GAP } from '../core/conflicts'
 import { Path, dist, rad, wrap, type Vec } from '../core/geometry'
-import type { ControlRule, LaneGraph } from '../core/graph'
+import type { Connector, ControlRule, LaneGraph } from '../core/graph'
 import { assumePhases } from '../core/phases'
 import { buildNetwork, levels, reachable, type Network } from '../core/network'
 import type { DemandSpec } from '../sim/demand'
@@ -74,6 +74,33 @@ function lay(roads: SiteRoad[]): Map<string, Laid> {
   }))
 }
 
+/**
+ * Legs run on past the site, where two of them may meet or lie on top of each other. The smaller road's
+ * outer end is cut back until they are clear, m by road.
+ */
+function openEnds(all: Laid[]): Map<string, number> {
+  const out = new Map<string, number>()
+  const lines = new Map(all.map((l) => [l, l.right.map((right) => new Path(offsetLine(l.road.pts, right)))]))
+  const size = (r: SiteRoad) => (isLink(r.cls) ? 0 : r.cls === 'motorway' ? 100 : 10) + r.lanes.length
+  for (const l of all) {
+    const { road, path } = l
+    if (road.from && road.to) continue
+    let cutBack = 0
+    for (const o of all) {
+      if (o === l || (!(o.road.from && o.road.to) && (size(o.road) < size(road) || (size(o.road) === size(road) && o.road.id > road.id)))) continue
+      for (const a of lines.get(l)!) for (const b of lines.get(o)!) {
+        for (let t = 0; t < path.length * 0.6; t += 2) {
+          const s = road.from ? path.length - t : t
+          const q = b.project(a.at((a.length * s) / path.length))
+          if (q.d < CLEARANCE && Math.abs(o.z((q.s / b.length) * o.path.length) - l.z(s)) < LEVEL_GAP) cutBack = Math.max(cutBack, t + 4)
+        }
+      }
+    }
+    if (cutBack && path.length - cutBack > 40) out.set(road.id, cutBack)
+  }
+  return out
+}
+
 type End = 'start' | 'end'
 const WEAVE = 40 // m; on a road shorter than this, cars side by side cannot trade lanes
 interface Attempt { graph: LaneGraph; laneRoad: Map<string, string>; issues: string[]; join?: number[] }
@@ -81,6 +108,7 @@ interface Attempt { graph: LaneGraph; laneRoad: Map<string, string>; issues: str
 function attempt(model: SiteModel): Attempt {
   const issues: string[] = []
   const laid = lay([...model.roads.values()])
+  const open = openEnds([...laid.values()])
   const trims = new Map<string, number>()
   const key = (road: string, end: End) => `${road}|${end}`
   const trim = (road: string, end: End) => trims.get(key(road, end)) ?? 0
@@ -173,8 +201,8 @@ function attempt(model: SiteModel): Attempt {
     for (const l of laid.values()) {
       const { road } = l
       const len = l.path.length
-      let t0 = road.from ? trim(road.id, 'start') : 0
-      let t1 = road.to ? trim(road.id, 'end') : 0
+      let t0 = road.from ? trim(road.id, 'start') : (open.get(road.id) ?? 0)
+      let t1 = road.to ? trim(road.id, 'end') : (open.get(road.id) ?? 0)
       const least = road.ring ? 4 : 8
       if (t0 + t1 > len - least) {
         const j = model.junctions.find((q) => q.id === road.from)
@@ -220,7 +248,8 @@ function attempt(model: SiteModel): Attempt {
           const using = road.lanes.flatMap((l, i) => (l.to.includes(to) ? [i] : []))
           if (!using.length) continue
           const turn = turnAngle(road, dest)
-          const outs = [...names.get(to)!, ...(accels.has(to) ? [accels.get(to)!] : [])].filter((_, i) => !dest.lanes[i]?.pocket)
+          const every = [...names.get(to)!, ...(accels.has(to) ? [accels.get(to)!] : [])].filter((_, i) => !dest.lanes[i]?.pocket)
+          const outs = mergeLanes(road, dest, j, every)
           let first = turn > rad(35) ? 0 : Math.max(0, outs.length - using.length)
           if (Math.abs(turn) <= rad(35)) {
             // Straight on: line lanes up with whichever exit lanes are nearest sideways.
@@ -259,48 +288,129 @@ function attempt(model: SiteModel): Attempt {
       if (used.some((p) => used.some((q) => beyond(p.to, q.to) && beyond(q.to, p.to)))) return { ...empty, join: [...j.nodes, ...k.nodes] }
     }
 
-    // Ramps swing in beside the outer lane, never into it.
+    // A ramp with a freeway lane to itself swings in beside the through lanes, never into them, and has nobody to give way to.
+    const byId = new Map(b.graph.lanes.map((l) => [l.id, l]))
+    const link = (c: Connector) => isLink(model.roads.get(laneRoad.get(c.from)!)!.cls)
     for (const c of b.graph.connectors) {
-      if (![...accels.values()].includes(c.to)) continue
-      const outer = b.graph.lanes.find((l) => l.id === c.to)!.left
-      const main = b.graph.connectors.find((q) => q.to === outer && !isLink(model.roads.get(laneRoad.get(q.from)!)!.cls))
+      const dest = model.roads.get(laneRoad.get(c.to)!)!
+      if (dest.cls !== 'motorway' || !link(c) || b.graph.connectors.some((q) => q !== c && q.to === c.to)) continue
+      const { left, right } = byId.get(c.to)!
+      const main = b.graph.connectors.find((q) => (q.to === left || q.to === right) && !link(q))
       if (!main) continue
+      if (c.control.kind === 'yield') c.control = { kind: 'free' }
       const line = new Path(main.pts)
+      const beside = main.to === left ? W : -W
       c.pts = c.pts.map((p, i) => {
         const at = line.at(line.project(p).s)
-        const right = (p.x - at.x) * Math.sin(at.h) - (p.y - at.y) * Math.cos(at.h)
-        return i === 0 || i === c.pts.length - 1 || right > W || right < -W ? p : shiftPoint(at, W)
+        const off = (p.x - at.x) * Math.sin(at.h) - (p.y - at.y) * Math.cos(at.h)
+        return i === 0 || i === c.pts.length - 1 || Math.abs(off) > W ? p : shiftPoint(at, beside)
       })
+    }
+
+    /**
+     * Where stop lines stand far back, the way through follows the mapped roads, drifting from one lane to the
+     * other. The usual curve would cut the corner and miss any bridge in between.
+     */
+    const follow = (from: string, to: string) => {
+      const [A, B] = [from, to].map((id) => laid.get(laneRoad.get(id)!)!)
+      const [p, q] = [from, to].map((id) => lanePts.get(id)!)
+      const [e, s] = [p.at(p.length), q.at(0)]
+      if (Math.abs(turnAngle(A.road, B.road)) > rad(50)) return undefined
+      const a0 = A.path.project(e).s
+      const b1 = B.path.project(s).s
+      const way = model.junctions.find((q) => q.id === A.road.to)?.via?.[`${A.road.id}|${B.road.id}`]
+      const mid = way && way.pts.length > 1 ? { path: new Path(way.pts), z: way.z } : undefined
+      const [ta, tm, tb] = [A.path.length - a0, mid?.path.length ?? 0, b1]
+      if (ta + tm + tb < 20 || (!mid && dist(A.path.at(A.path.length), B.path.at(0)) > 15)) return undefined
+      const midZ = mid && levels({ level: [0, 0], levels: mid.z }, mid.path)
+      const total = ta + tm + tb
+      const n = Math.max(4, Math.ceil(total / 3))
+      const centre = (u: number) => (u <= ta ? A.path.at(a0 + u) : u < ta + tm ? mid!.path.at(u - ta) : B.path.at(u - ta - tm))
+      const pts: Vec[] = []
+      const z: number[] = []
+      const side = (at: { x: number; y: number; h: number }, o: Vec) => (o.x - at.x) * Math.sin(at.h) - (o.y - at.y) * Math.cos(at.h)
+      const [r0, r1] = [side(centre(0), e), side(B.path.at(b1), s)]
+      for (let i = 0; i <= n; i++) {
+        const u = (total * i) / n
+        // Average the line over a few car lengths, so a mapped corner becomes a bend.
+        const w = Math.min(9, u, total - u)
+        const [c0, c1, c2] = [centre(u - w), centre(u), centre(u + w)]
+        const point = { x: (c0.x + c1.x + c2.x) / 3, y: (c0.y + c1.y + c2.y) / 3 }
+        const h = w > 0.5 ? Math.atan2(c2.y - c0.y, c2.x - c0.x) : c1.h
+        const f = i / n
+        pts.push(shiftPoint({ ...point, h }, r0 + (r1 - r0) * f * f * (3 - 2 * f)))
+        z.push(u <= ta ? A.z(a0 + u) : u < ta + tm ? midZ!(u - ta) : B.z(u - ta - tm))
+      }
+      pts[0] = { x: e.x, y: e.y }
+      pts[n] = { x: s.x, y: s.y }
+      return { pts, levels: z, level: z[0] }
     }
 
     // Turning paths must stay clear of lanes they do not belong to.
     const stray: { conn: string; ends: string[] }[] = []
     for (const j of model.junctions) {
       const own = [...j.in.map((id) => ({ id, end: 'end' as End })), ...j.out.map((id) => ({ id, end: 'start' as End }))]
-      const near = own.flatMap((o) => b.graph.lanes.filter((l) => laneRoad.get(l.id) === o.id).map((l) => ({ ...o, lane: l, path: lanePts.get(l.id)! })))
+      // Lanes of other junctions count too: a long path can cross a road that has nothing to do with this one.
+      const near = b.graph.lanes.map((lane) => ({ ends: own.filter((o) => o.id === laneRoad.get(lane.id)).map((o) => key(o.id, o.end)), lane, path: lanePts.get(lane.id)! }))
       const box = (p: Vec[]) => [Math.min(...p.map((q) => q.x)), Math.min(...p.map((q) => q.y)), Math.max(...p.map((q) => q.x)), Math.max(...p.map((q) => q.y))]
       const boxes = near.map((n) => box(n.path.pts))
       const inbound = new Set(j.in)
       for (const c of b.graph.connectors) {
         const road = laneRoad.get(c.from)!
         if (!inbound.has(road)) continue
-        const path = new Path(c.pts)
-        const w = box(c.pts)
-        for (const [i, n] of near.entries()) {
-          const q = boxes[i]
-          if (w[0] > q[2] + 3 || q[0] > w[2] + 3 || w[1] > q[3] + 3 || q[1] > w[3] + 3) continue
-          if (n.lane.id === c.from || n.lane.id === c.to) continue
-          const line = n.path
-          let hit = false
-          for (let s = 0; s <= path.length && !hit; s += 1) {
-            const q = line.project(path.at(s))
-            hit = q.d < CLEARANCE - 0.3 && Math.abs(levels(n.lane, line)(q.s) - c.level) < LEVEL_GAP
-          }
-          if (hit) stray.push({ conn: c.id, ends: [...new Set([key(n.id, n.end), key(road, 'end'), key(laneRoad.get(c.to)!, 'start')])] })
+        /** Places where a path runs into lanes it does not belong to. */
+        const clips = (pts: Vec[], z: (s: number) => number) => {
+          const path = new Path(pts)
+          const w = box(pts)
+          return near.filter((n, i) => {
+            const q = boxes[i]
+            if (w[0] > q[2] + 3 || q[0] > w[2] + 3 || w[1] > q[3] + 3 || q[1] > w[3] + 3) return false
+            if (n.lane.id === c.from || n.lane.id === c.to) return false
+            for (let s = 0; s <= path.length; s += 1) {
+              const q = n.path.project(path.at(s))
+              if (q.d < CLEARANCE - 0.3 && Math.abs(levels(n.lane, n.path)(q.s) - z(s)) < LEVEL_GAP) return true
+            }
+            return false
+          })
         }
+        let hits = clips(c.pts, () => c.level)
+        if (hits.length) {
+          const real = follow(c.from, c.to)
+          const left = real && clips(real.pts, levels({ level: [0, 0], levels: real.levels }, new Path(real.pts)))
+          if (left && left.length < hits.length) {
+            Object.assign(c, real)
+            hits = left
+          }
+        }
+        // A turn that would have to start behind its own stop line needs that line further back.
+        const [e, s] = [lanePts.get(c.from)!, lanePts.get(c.to)!].map((q, i) => q.at(i ? 0 : q.length))
+        const ahead = (s.x - e.x) * Math.cos(e.h) + (s.y - e.y) * Math.sin(e.h)
+        const bend = Math.abs(wrap(s.h - e.h))
+        if (ahead < 2 && bend > rad(45) && bend < rad(135)) stray.push({ conn: c.id, ends: [key(road, 'end')] })
+        for (const n of hits) stray.push({ conn: c.id, ends: [...new Set([...n.ends, key(road, 'end'), key(laneRoad.get(c.to)!, 'start')])] })
       }
     }
     return { graph: b.graph, laneRoad, stray, join: undefined as number[] | undefined }
+  }
+
+  /** Where a ramp joins a freeway it takes the outer lanes, and through traffic stays out of any lane added for it. */
+  function mergeLanes(road: SiteRoad, dest: SiteRoad, j: SiteJunction, outs: string[]): string[] {
+    if (dest.cls !== 'motorway') return outs
+    const into = j.in.map((id) => model.roads.get(id)!).filter((r) => r.lanes.some((l) => l.to.includes(dest.id)))
+    const ramps = into.filter((r) => isLink(r.cls))
+    const main = into.filter((r) => !isLink(r.cls))
+    if (ramps.length !== 1 || !main.length) return outs
+    const using = (r: SiteRoad) => r.lanes.filter((l) => l.to.includes(dest.id)).length
+    const n = using(ramps[0])
+    const back = (r: SiteRoad) => {
+      const { path } = laid.get(r.id)!
+      return path.at(Math.max(0, path.length - 40))
+    }
+    const [a, b] = [back(main[0]), back(ramps[0])]
+    const right = !!dest.accel || (b.x - a.x) * Math.sin(a.h) - (b.y - a.y) * Math.cos(a.h) > 0
+    if (road === ramps[0]) return right ? outs.slice(-n) : outs.slice(0, n)
+    const added = Math.max(dest.accel ? 1 : 0, Math.min(n, outs.length - main.reduce((t, r) => t + using(r), 0)))
+    return added <= 0 ? outs : right ? outs.slice(0, -added) : outs.slice(added)
   }
 
   function issuesOnce(s: string) {

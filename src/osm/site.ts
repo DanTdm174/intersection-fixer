@@ -44,6 +44,8 @@ export interface SiteJunction {
   out: string[]
   /** Movements that are possible, by approach. */
   moves: Record<string, string[]>
+  /** The mapped way through the junction, by approach and exit, where there is one. */
+  via?: Record<string, { pts: Vec[]; z: number[] }>
 }
 
 export interface Boundary { x: number; y: number; r: number }
@@ -108,6 +110,12 @@ function walk(net: RoadNet, first: Arc, stops: Set<number>, max: number, dir: 1 
 }
 
 const bigRoad = (cls: string) => cls === 'motorway' || cls === 'motorway_link'
+
+/** Too close to be two junctions. Freeway merges stay apart, but not a ramp's crossings with the two sides of one street. */
+function oneJunction(net: RoadNet, a: number, b: number, arcs: Arc[]): boolean {
+  const street = (id: number) => [...(net.out.get(id) ?? []), ...(net.in.get(id) ?? [])].some((q) => !bigRoad(q.cls))
+  return !arcs.some((q) => bigRoad(q.cls)) || (arcs.every((q) => q.cls !== 'motorway') && street(a) && street(b))
+}
 
 const BIG = 45 // decision points; more than one interchange has
 
@@ -188,7 +196,7 @@ export function extractSite(data: OsmData, boundary: Boundary, joins: number[][]
   for (const id of picks) {
     for (const [first, dir] of [...(net.out.get(id) ?? []).map((a) => [a, 1] as const), ...(net.in.get(id) ?? []).map((a) => [a, -1] as const)]) {
       const w = walk(net, first, every, JOIN, dir)
-      if (w.end === undefined || w.length >= JOIN || w.arcs.some((q) => q.ring || bigRoad(q.cls))) continue
+      if (w.end === undefined || w.length >= JOIN || w.arcs.some((q) => q.ring) || !oneJunction(net, id, w.end, w.arcs)) continue
       if (dist(node(w.end), boundary) <= boundary.r + SPILL) picks.add(w.end)
     }
   }
@@ -200,7 +208,7 @@ export function extractSite(data: OsmData, boundary: Boundary, joins: number[][]
   for (const id of picks) {
     for (const a of net.out.get(id) ?? []) {
       const w = walk(net, a, picks, JOIN)
-      if (w.end !== undefined && w.length < JOIN && !w.arcs.every((q) => q.ring) && !w.arcs.some((q) => bigRoad(q.cls))) union(id, w.end)
+      if (w.end !== undefined && w.length < JOIN && !w.arcs.every((q) => q.ring) && oneJunction(net, id, w.end, w.arcs)) union(id, w.end)
     }
   }
   for (const group of joins) {
@@ -212,7 +220,7 @@ export function extractSite(data: OsmData, boundary: Boundary, joins: number[][]
   for (const id of picks) members.set(home(id), [...(members.get(home(id)) ?? []), id])
 
   // ---- roads between junctions, and legs that leave the site
-  interface Chain { id: string; arcs: Arc[]; from?: string; to?: string; length: number }
+  interface Chain { id: string; arcs: Arc[]; from?: string; to?: string; length: number; loop?: number }
   const chains: Chain[] = []
   const through = new Set<string>() // arcs inside a junction
   const reach = (a: Arc) => (a.cls === 'motorway' ? 500 : 240)
@@ -228,12 +236,12 @@ export function extractSite(data: OsmData, boundary: Boundary, joins: number[][]
       const loops = w.end !== undefined && home(w.end) === home(id) && w.length >= 90 && !w.arcs.every((q) => q.ring)
       const to = w.end === undefined || loops ? undefined : home(w.end)
       if (to === home(id) && w.length < 90 && !w.arcs.some((q) => q.ring)) w.arcs.forEach((q) => through.add(q.id))
-      else chains.push({ id: `${a.id}>`, arcs: to === undefined ? near(w.arcs, reach(a)) : w.arcs, from: home(id), to, length: w.length })
+      else chains.push({ id: `${a.id}>`, arcs: to === undefined ? near(w.arcs, reach(a)) : w.arcs, from: home(id), to, length: w.length, loop: loops ? w.length : undefined })
     }
     for (const a of net.in.get(id) ?? []) {
       const w = walk(net, a, picks, SEARCH, -1)
       const loops = w.end !== undefined && home(w.end) === home(id) && w.length >= 90 && !w.arcs.every((q) => q.ring)
-      if (w.end === undefined || loops) chains.push({ id: `>${a.id}`, arcs: near(w.arcs, reach(a)).reverse(), to: home(id), length: Math.min(w.length, reach(a)) })
+      if (w.end === undefined || loops) chains.push({ id: `>${a.id}`, arcs: near(w.arcs, reach(a)).reverse(), to: home(id), length: Math.min(w.length, reach(a)), loop: loops ? w.length : undefined })
     }
   }
   // Legs stop short of any other road they would meet beyond the boundary. If that leaves
@@ -253,32 +261,38 @@ export function extractSite(data: OsmData, boundary: Boundary, joins: number[][]
     }
     return max
   }
-  const rooms = new Map(chains.filter((c) => !c.from || !c.to).map((c) => [c.id, room(c, reach(c.from ? c.arcs[0] : c.arcs[c.arcs.length - 1]))]))
+  // Both ends of a loop are the same road, so each gets less than half of it.
+  const rooms = new Map(chains.filter((c) => !c.from || !c.to).map((c) => [c.id, Math.min(c.loop ? c.loop / 2 - 8 : Infinity, room(c, reach(c.from ? c.arcs[0] : c.arcs[c.arcs.length - 1])))]))
   if (close.size) return extractSite(data, boundary, joins, [...extra, ...close])
   const starts = new Map(chains.filter((c) => c.from).map((c) => [c.arcs[0].id, c]))
 
   // ---- possible movements
   const moves = new Map<string, Set<string>>()
+  const via = new Map<string, { pts: Vec[]; z: number[] }>()
   for (const c of chains) {
     if (!c.to) continue
     const found = new Set<string>()
     const last = c.arcs[c.arcs.length - 1]
     const enter = heading(c.arcs.flatMap((a) => a.pts), 'end')
     const seen = new Set<string>()
-    const go = (a: Arc, length: number) => {
+    const go = (a: Arc, length: number, way: Arc[]) => {
       for (const b of net.next(a)) {
         const out = starts.get(b.id)
         if (out && out.from === c.to) {
           const turn = Math.abs(wrap(heading(out.arcs.flatMap((q) => q.pts), 'start') - enter))
           const same = !!last.name && last.name === b.name && !b.ring && !last.ring
-          if (turn < deg(same ? 105 : 148)) found.add(out.id)
+          if (turn < deg(same ? 105 : 148)) {
+            found.add(out.id)
+            const at = `${c.id}|${out.id}`
+            if (way.length && !via.has(at)) via.set(at, { pts: way.flatMap((q) => q.pts), z: way.flatMap((q) => q.pts.map(() => q.z)) })
+          }
         } else if (through.has(b.id) && !seen.has(b.id) && length + b.length < MOVE_MAX) {
           seen.add(b.id)
-          go(b, length + b.length)
+          go(b, length + b.length, [...way, b])
         }
       }
     }
-    go(last, 0)
+    go(last, 0, [])
     moves.set(c.id, found)
   }
   // Roads that lead nowhere, or that nothing leads to, cannot carry traffic.
@@ -341,6 +355,7 @@ export function extractSite(data: OsmData, boundary: Boundary, joins: number[][]
       at: { x: pts.reduce((t, p) => t + p.x, 0) / pts.length, y: pts.reduce((t, p) => t + p.y, 0) / pts.length },
       control: { v: 'signs', src: 'assumed' }, in: into.map((c) => c.id), out: out.map((c) => c.id),
       moves: Object.fromEntries(into.map((c) => [c.id, movesOf(c.id)])),
+      via: Object.fromEntries(into.flatMap((c) => movesOf(c.id).flatMap((m) => (via.has(`${c.id}|${m}`) ? [[`${c.id}|${m}`, via.get(`${c.id}|${m}`)!]] : [])))),
     }
     const inner = net.arcs.filter((a) => through.has(a.id) && ids.includes(a.from)).flatMap((a) => a.nodes)
     readControl(net, j, into, roads, inner, notes)
