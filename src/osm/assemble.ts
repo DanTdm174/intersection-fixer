@@ -63,15 +63,18 @@ function lay(roads: SiteRoad[]): Map<string, Laid> {
       if (need > 0) for (const r of [a, b]) shift.set(r.id, Math.max(shift.get(r.id) ?? 0, need / 2))
     }
   }
-  return new Map(roads.map((road) => {
-    const path = lines.get(road.id)!
+  const place = (road: SiteRoad): Laid => {
+    const path = new Path(road.pts)
     const n = road.lanes.length
     const start = road.oneway ? (-(n - 1) / 2) * W + (shift.get(road.id) ?? 0) : W / 2 + (road.centre ? W / 2 : 0)
-    return [road.id, {
+    return {
       road, path, z: levels({ level: [0, 0], levels: road.z }, path),
       right: road.lanes.map((_, i) => start + i * W), accelRight: road.accel ? start + n * W : undefined,
-    }]
-  }))
+    }
+  }
+  const spanned = widenBridges(roads.map(place)).map(place)
+  // Twice, since a road that moved may now touch a third.
+  return new Map(spreadApart(spreadApart(spanned).map(place)).map((road) => [road.id, place(road)]))
 }
 
 /**
@@ -99,6 +102,120 @@ function openEnds(all: Laid[]): Map<string, number> {
     if (cutBack && path.length - cutBack > 40) out.set(road.id, cutBack)
   }
   return out
+}
+
+/** The same road with a point at least every few metres, moved sideways and with its levels changed. */
+function reshape(l: Laid, aside: (s: number) => number, z: (s: number) => number = l.z): SiteRoad {
+  const n = Math.max(2, Math.ceil(l.path.length / 4))
+  const at = Array.from({ length: n + 1 }, (_, i) => (l.path.length * i) / n)
+  return { ...l.road, pts: at.map((s) => shiftPoint(l.path.at(s), aside(s))), z: at.map(z) }
+}
+
+const BRIDGE_NEAR = 30 // m, how far past its mapped end a bridge may still be the reason two roads cross
+
+/** Bridges are often mapped a little short, so the outer lanes of the road below would meet the road above. */
+function widenBridges(all: Laid[]): SiteRoad[] {
+  const spans = new Map<Laid, { from: number; to: number; z: number }[]>()
+  const half = (l: Laid) => Math.max(...l.right.map(Math.abs), Math.abs(l.accelRight ?? 0)) + W
+  /** The nearest stretch of a road on another level than the one it has at `s`. */
+  const change = (l: Laid, s: number) => {
+    for (let d = 2; d <= BRIDGE_NEAR + 10; d += 2) {
+      for (const at of [s - d, s + d]) if (at > 0 && at < l.path.length && Math.abs(l.z(at) - l.z(s)) >= LEVEL_GAP) return { d, z: Math.round(l.z(at)) }
+    }
+    return undefined
+  }
+  for (let i = 0; i < all.length; i++) {
+    for (let k = i + 1; k < all.length; k++) {
+      const [a, b] = [all[i], all[k]]
+      if ([a.road.from, a.road.to].some((j) => j && (j === b.road.from || j === b.road.to))) continue
+      for (let s = 0; s < a.path.length; s += 3) {
+        const p = a.path.at(s)
+        const q = b.path.project(p)
+        if (q.d > 3 || q.s < 1 || q.s > b.path.length - 1) continue
+        const angle = Math.abs(Math.sin(p.h - b.path.at(q.s).h))
+        if (angle < 0.35) continue
+        const [ca, cb] = [change(a, s), change(b, q.s)]
+        const level = Math.abs(a.z(s) - b.z(q.s)) < LEVEL_GAP
+        // On one level where they cross, or on two there but not across the whole width.
+        const use = level ? (ca && (!cb || ca.d <= cb.d) ? { l: a, o: b, s, z: ca.z } : cb && { l: b, o: a, s: q.s, z: cb.z })
+          : Math.abs(a.z(s)) >= Math.abs(b.z(q.s)) ? { l: a, o: b, s, z: Math.round(a.z(s)) } : { l: b, o: a, s: q.s, z: Math.round(b.z(q.s)) }
+        if (!use) continue
+        const reach = (half(use.o) + half(use.l) * Math.sqrt(1 - angle ** 2)) / angle + 3
+        spans.set(use.l, [...(spans.get(use.l) ?? []), { from: use.s - reach, to: use.s + reach, z: use.z }])
+      }
+    }
+  }
+  return all.map((l) => {
+    const mine = spans.get(l)
+    return mine ? reshape(l, () => 0, (s) => mine.find((q) => s >= q.from && s <= q.to)?.z ?? l.z(s)) : l.road
+  })
+}
+
+const ASIDE_MAX = 14 // m
+const EASE = 0.08 // m sideways per m along
+const BESIDE = W + 0.15 // between the nearest lanes of two roads side by side
+const BACK_MAX = 70 // m, how far a stop line may stand from the junction to keep a turn clear of its lane
+
+/**
+ * Where roads part, join or run side by side, the map draws their centre lines closer than their lanes are wide.
+ * Move them apart just there. Opposite directions share the move; otherwise the smaller road makes it.
+ */
+function spreadApart(all: Laid[]): SiteRoad[] {
+  const STEP = 4
+  const moves = new Map(all.map((l) => [l, new Array<number>(Math.ceil(l.path.length / STEP) + 1).fill(0)]))
+  const edges = (l: Laid) => {
+    const r = l.accelRight === undefined ? l.right : [...l.right, l.accelRight]
+    return [Math.min(...r), Math.max(...r)]
+  }
+  const size = (r: SiteRoad) => (isLink(r.cls) ? 0 : r.cls === 'motorway' ? 100 : 10) + r.lanes.length
+  for (const a of all) {
+    for (const b of all) {
+      if (a === b || a.road.ring || b.road.ring) continue
+      const leads = (!!a.road.to && a.road.to === b.road.from) || (!!a.road.from && a.road.from === b.road.to)
+      const [a0, a1] = edges(a)
+      const [b0, b1] = edges(b)
+      const seen: { i: number; side: number; same: boolean }[] = []
+      for (let i = 0; i * STEP <= a.path.length; i++) {
+        const p = a.path.at(i * STEP)
+        const q = b.path.project(p)
+        if (q.d > 40 || q.s < 0.5 || q.s > b.path.length - 0.5 || Math.abs(a.z(i * STEP) - b.z(q.s)) >= LEVEL_GAP) continue
+        const o = b.path.at(q.s)
+        const turn = Math.abs(wrap(o.h - p.h))
+        if (turn > 0.45 && turn < Math.PI - 0.45) continue
+        seen.push({ i, side: (o.x - p.x) * Math.sin(p.h) - (o.y - p.y) * Math.cos(p.h), same: turn < 1 })
+      }
+      if (seen.length < 3) continue
+      // Which side the other road is on shows best where the two are furthest apart.
+      const far = seen.reduce((m, q) => (Math.abs(q.side) > Math.abs(m.side) ? q : m))
+      const { same } = far
+      if (same && leads) continue // one runs into the other
+      if (same && (size(a.road) > size(b.road) || (size(a.road) === size(b.road) && a.road.id < b.road.id))) continue
+      // Oncoming lanes are on the left, unless the map clearly shows a street that swaps sides.
+      const onRight = same ? far.side > 0 : far.side > 4
+      const list = moves.get(a)!
+      for (const q of seen) {
+        const [lo, hi] = same ? [q.side + b0, q.side + b1] : [q.side - b1, q.side - b0]
+        const need = onRight ? a1 + BESIDE - lo : hi + BESIDE - a0
+        if (need <= 0.05) continue
+        const by = Math.min(ASIDE_MAX, same ? need : need / 2) * (onRight ? -1 : 1)
+        if (Math.abs(by) > Math.abs(list[q.i])) list[q.i] = by
+      }
+    }
+  }
+  return all.map((l) => {
+    const list = moves.get(l)!
+    if (!list.some(Boolean)) return l.road
+    // Ease in and out gently, or drivers would brake for a kink that is not there.
+    const eased = list.map((_, i) => list.reduce((best, v, k) => {
+      const left = Math.abs(v) - EASE * STEP * Math.abs(i - k)
+      return left > Math.abs(best) ? Math.sign(v) * left : best
+    }, 0))
+    return reshape(l, (s) => {
+      const f = Math.min(eased.length - 1, s / STEP)
+      const i = Math.floor(f)
+      return eased[i] + ((eased[i + 1] ?? eased[i]) - eased[i]) * (f - i)
+    })
+  })
 }
 
 type End = 'start' | 'end'
@@ -168,6 +285,25 @@ function attempt(model: SiteModel): Attempt {
     if (!r.stray.length) break
     for (const k of new Set(r.stray.flatMap((s) => s.ends))) trims.set(k, (trims.get(k) ?? 0) + 1)
   }
+  // Still not clear: move just the lanes that are in the way, as far as they need.
+  for (let round = 0; round < 8 && best!.r.stray.length; round++) {
+    if (!round) {
+      trims.clear()
+      best!.trims.forEach((v, k) => trims.set(k, v))
+    }
+    const from = round ? connect(model, laid, trim) : best!.r
+    if (from.join) break
+    if (from.stray.length < best!.r.stray.length) best = { r: from, trims: new Map(trims) }
+    let moved = false
+    for (const { back } of from.stray) {
+      if (!back) continue
+      const { length } = laid.get(back.end.split('|')[0])!.path
+      if (back.to > Math.min(BACK_MAX, length * 0.6) || back.to <= (trims.get(back.end) ?? 0)) continue
+      trims.set(back.end, back.to)
+      moved = true
+    }
+    if (!moved) break
+  }
   const { r, trims: kept } = best!
   for (const j of model.junctions) if (j.control.v === 'signal') addSignal(r.graph, model, j, r.laneRoad)
   if (r.stray.length) {
@@ -197,7 +333,7 @@ function attempt(model: SiteModel): Attempt {
     const laneRoad = new Map<string, string>()
     const names = new Map<string, string[]>()
     const accels = new Map<string, string>()
-    const empty = { graph: b.graph, laneRoad, stray: [] as { conn: string; ends: string[] }[] }
+    const empty = { graph: b.graph, laneRoad, stray: [] as { conn: string; ends: string[]; back?: { end: string; to: number } }[] }
     for (const l of laid.values()) {
       const { road } = l
       const len = l.path.length
@@ -347,7 +483,7 @@ function attempt(model: SiteModel): Attempt {
     }
 
     // Turning paths must stay clear of lanes they do not belong to.
-    const stray: { conn: string; ends: string[] }[] = []
+    const stray: { conn: string; ends: string[]; back?: { end: string; to: number } }[] = []
     for (const j of model.junctions) {
       const own = [...j.in.map((id) => ({ id, end: 'end' as End })), ...j.out.map((id) => ({ id, end: 'start' as End }))]
       // Lanes of other junctions count too: a long path can cross a road that has nothing to do with this one.
@@ -387,7 +523,23 @@ function attempt(model: SiteModel): Attempt {
         const ahead = (s.x - e.x) * Math.cos(e.h) + (s.y - e.y) * Math.sin(e.h)
         const bend = Math.abs(wrap(s.h - e.h))
         if (ahead < 2 && bend > rad(45) && bend < rad(135)) stray.push({ conn: c.id, ends: [key(road, 'end')] })
-        for (const n of hits) stray.push({ conn: c.id, ends: [...new Set([...n.ends, key(road, 'end'), key(laneRoad.get(c.to)!, 'start')])] })
+        const line = new Path(c.pts)
+        for (const n of hits) {
+          // How far the clipped lane itself would have to stop short, or start late, to stay out of the way.
+          const met: number[] = []
+          for (let s = 0; s <= line.length; s += 1) {
+            const q = n.path.project(line.at(s))
+            if (q.d < CLEARANCE - 0.3) met.push(q.s)
+          }
+          const id = laneRoad.get(n.lane.id)!
+          const { from, to } = model.roads.get(id)!
+          // For a lane of another junction, the end nearest to where they meet.
+          const late = met.length > 0 && met[0] > n.path.length / 2
+          const end = n.ends[0] ?? (late ? to && key(id, 'end') : from && key(id, 'start'))
+          const now = trim(id, end?.endsWith('end') ? 'end' : 'start')
+          const back = end && met.length ? { end, to: now + 1.5 + (end.endsWith('end') ? n.path.length - Math.min(...met) : Math.max(...met)) } : undefined
+          stray.push({ conn: c.id, ends: [...new Set([...n.ends, key(road, 'end'), key(laneRoad.get(c.to)!, 'start')])], back })
+        }
       }
     }
     return { graph: b.graph, laneRoad, stray, join: undefined as number[] | undefined }
@@ -408,7 +560,7 @@ function attempt(model: SiteModel): Attempt {
     }
     const [a, b] = [back(main[0]), back(ramps[0])]
     const right = !!dest.accel || (b.x - a.x) * Math.sin(a.h) - (b.y - a.y) * Math.cos(a.h) > 0
-    if (road === ramps[0]) return right ? outs.slice(-n) : outs.slice(0, n)
+    if (road.id === ramps[0].id) return right ? outs.slice(-n) : outs.slice(0, n)
     const added = Math.max(dest.accel ? 1 : 0, Math.min(n, outs.length - main.reduce((t, r) => t + using(r), 0)))
     return added <= 0 ? outs : right ? outs.slice(0, -added) : outs.slice(added)
   }

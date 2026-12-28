@@ -9,7 +9,7 @@ watch traffic before and after.
 npm install
 npm run dev      # local app
 npm test         # safety, flow, import and determinism checks, about a minute
-npm run test:sites  # the 100 real sites, several minutes
+npm run test:sites  # the 190 real sites, about 10 minutes
 npm run build    # static site in dist/
 ```
 
@@ -32,7 +32,8 @@ background, search and new places need the network.
 1. Roads within 700 m of the click are downloaded and kept in the browser for 30 days.
 2. Nearby nodes are grouped into junctions. Interchanges reach out to where their ramps join the freeway.
 3. Each approach gets lanes, turns, speed and control. Every value is marked as from the map, assumed or edited.
-4. Corrections are stored apart from the map data and applied on top of it.
+4. Where centre lines are drawn closer than the lanes are wide, the roads are moved apart, and bridges mapped short are lengthened to cross the whole road below.
+5. Corrections are stored apart from the map data and applied on top of it.
 
 OpenStreetMap has no traffic counts or signal timing, so volumes, turning shares and timing are always assumed.
 
@@ -43,7 +44,7 @@ Each redesign takes any lane graph and returns a new one, or the reason it does 
 - **Retime the signal**: phases and green times with the least delay by the Highway Capacity Manual formula, for the volumes on screen. Cycles run 60 to 140 seconds. It never tries the simulator, so it is not tuned on the runs that judge it. Every design with a signal gets the same treatment, so road changes are not credited with what timing alone can do.
 - **Add left-turn lanes**: where left turns share a lane, the approach is long enough and the wider road clears its neighbours.
 - **Ban some left turns**: only where every driver still has a way round inside the site.
-- **Roundabout**, one or two lanes: any number and angle of legs, if they are far enough apart and the circle fits.
+- **Roundabout**, one or two lanes: any number and angle of legs, if they are far enough apart, the circle fits, and no entry gets over 125% of what the Highway Capacity Manual says it can take.
 - **Median U-turns**: no left turns at a four-leg signal. Drivers pass it, turn round about 490 ft on, and turn right.
 - **Restricted crossing U-turns**: side streets may only turn right, then turn round. Not offered where the side street is busy.
 - **Realign skewed legs**: turns the quieter legs by up to 32° where legs meet at under 65°.
@@ -70,17 +71,18 @@ room for a car stuck between lanes. A ramp with a freeway lane to itself joins w
 
 ## How often it fails
 
-Tested on 130 real junctions picked by a random draw ([how, and full results](tests/fifty/README.md)):
+Tested on 190 real junctions picked by a random draw ([how, and full results](tests/fifty/README.md)):
 
 | | Fail |
 |---|---|
 | Signals, stop signs, existing roundabouts, five or more legs | 3 of 70 (4%) |
-| Freeway ramp junctions the code was tuned on | 8 of 30 (27%) |
-| Freeway ramp junctions it had never seen | **10 of 30 (33%)** |
+| Freeway ramp junctions the code was tuned on | 22 of 90 (24%) |
+| Freeway ramp junctions it had never seen | **9 of 30 (30%)** |
 
 A site fails if cars overlap, run a red light, freeze or never leave, in the current layout or in any redesign
 offered. The third row is the one to expect at a new ramp. The 70 other junctions were also tuned on, so expect new
-ones to do somewhat worse. The app checks for overlapping and frozen cars in every run. If it finds any, it says not to trust the numbers and does not rank that layout.
+ones to do somewhat worse. The app checks for overlapping and frozen cars in every run. If it finds any, it says not to trust the numbers and does not rank that layout. It can miss a jam
+that keeps creeping: it flagged 30 of the 34 failing sites.
 
 ## Deploy
 

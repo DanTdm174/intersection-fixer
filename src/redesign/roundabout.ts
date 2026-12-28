@@ -2,7 +2,8 @@ import { LANE_WIDTH as W, LATERAL_ACCEL, connectPath } from '../core/build'
 import { Path, dist, type Vec } from '../core/geometry'
 import type { ControlRule, Lane, LaneGraph } from '../core/graph'
 import { trim, type Result } from './changes'
-import { allServed, junctionsOf, legCount, legName, mainJunction, straysNear, surveyed, toBuilding, type Context, type Junction, type Road } from './layout'
+import { buildNetwork } from '../core/network'
+import { allServed, assignFlows, junctionsOf, legCount, legName, mainJunction, straysNear, surveyed, toBuilding, type Context, type Junction, type Road } from './layout'
 
 const TURN = 2 * Math.PI
 const APPROACH = 9 // how far outside the ring its entries and exits begin, m
@@ -46,9 +47,27 @@ export function circle({ graph, demand, land }: Context, j: Junction, lanes: 1 |
       why = 'some trips would have no way through'
       continue
     }
+    const over = overload(built, demand, lanes)
+    if (over) return { no: `One entry would get about ${over.flow} vehicles an hour and could take about ${over.room}.` }
     return { graph: built, across: across(edge), edge }
   }
   return { no: `It does not fit: ${why}.` }
+}
+
+/** The most overloaded entry, by the Highway Capacity Manual's roundabout formulas. A little over can still clear between peaks. */
+function overload(g: LaneGraph, demand: Context['demand'], lanes: 1 | 2) {
+  const { flow: flows } = assignFlows(buildNetwork(g), demand)
+  const flow = (id: string) => flows.get(id) ?? 0
+  let worst: { flow: number; room: number } | undefined
+  for (const c of g.connectors) {
+    if (!c.to.startsWith('ring') || c.from.startsWith('ring')) continue
+    const node = c.to.split('#')[0]
+    const round = g.connectors.filter((q) => q.from.startsWith('ring') && q.to.split('#')[0] === node).reduce((t, q) => t + flow(q.id), 0)
+    const room = lanes === 1 ? 1380 * Math.exp(-0.00102 * round) : 1420 * Math.exp(-0.00085 * round)
+    if (flow(c.id) > room * 1.25 && (!worst || flow(c.id) / room > worst.flow / worst.room)) worst = { flow: flow(c.id), room }
+  }
+  const tidy = (n: number) => Math.round(n / 50) * 50
+  return worst && { flow: tidy(worst.flow), room: tidy(worst.room) }
 }
 const across = (r: number) => Math.round((2 * r * FEET) / 5) * 5
 
@@ -188,6 +207,8 @@ function build(graph: LaneGraph, j: Junction, n: 1 | 2, r: number): LaneGraph | 
     // A single entry lane feeds the outer lane; two entry lanes each take their own.
     for (const a of q.in) a.kept.forEach((l, k) => join(l.id, name(i, a.kept.length === 1 ? n - 1 : k), { kind: 'yield' }))
   })
+  const there = new Set(g.lanes.map((l) => l.id))
+  if (g.connectors.some((q) => !there.has(q.from) || !there.has(q.to))) return 'its turn lanes also serve another junction'
   g.islands = [...(g.islands ?? []), { at: c, r: rings[0] - W / 2 - 0.4 }]
 
   const old = straysNear(graph, c, reach + 40)

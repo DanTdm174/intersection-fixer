@@ -1,12 +1,13 @@
-# A hundred and thirty real sites
+# A hundred and ninety real sites
 
-Two draws of 50 US junctions and one of 30 freeway ramps, used to measure how often the app fails.
+Two draws of 50 US junctions and three of 30 freeway ramps, used to measure how often the app fails.
 
 **How they were picked.** From [BBBike](https://download.bbbike.org/osm/bbbike/) city extracts of OpenStreetMap dated
 2026-12-19, by a seeded random draw per kind and city, before any result was seen: 15 traffic signals, 8 stop signs,
 5 existing roundabouts, 7 nodes with five or more arms and 15 ends of freeway ramps. `sites.json` lists them, with the
 number of candidates each was drawn from (`of`). The second set uses the same cities and another seed. The third is
-two more ramps in each of the 15 ramp cities, drawn the same way with a third seed. These are urban
+two more ramps in each of the 15 ramp cities, drawn the same way with a third seed, and the fourth and
+fifth are two more each, from the extracts of 2026-12-26. These are urban
 extracts, and ramps are drawn far more often than they occur, so the total is not the rate for a random US junction.
 
 **What was saved.** The same data the app's own Overpass query asks for: roads within 700 m, turn restrictions, and
@@ -32,9 +33,28 @@ older code run on it afterwards, for comparison.
 By kind, after the ramp fixes: ramps 8 of 30 in the first two sets (18 before) and 10 of 30 in the third (14 before),
 other junctions 3 of 70 (6 before). The gain on unseen ramps is smaller than on the ones used for tuning.
 
-In 9 of the 10 unseen failures cars overlap: a turn cuts across a lane mapped too close to it. In 4, cars freeze (8
-before). `KNOWN` in `../fifty.ts` lists every failing site, and the test checks that the app itself notices: it then
-shows a warning and does not rank the numbers. It notices 20 of the 21. In the other (first/ramp-washingtondc, retimed
-signal) a car freezes only after the 18 minutes the app simulates.
+## After the overlap fixes
+
+The third set then showed that most overlaps came from roads drawn on top of each other and bridges mapped short. Fixing
+those used the first three sets. The fourth was run once on code thought final: 10 of 30 failed. A check afterwards found
+that the fix made cars brake where freeways split, which added delay without failing any test. Correcting that changed the
+results, so the fourth set no longer counts as unseen, and a fifth was drawn. It was run once and nothing was changed after it.
+"Before" is the previous version, run on the same sites.
+
+| | Before | After |
+|---|---|---|
+| Ramps in the first three sets | 18 of 60 | 13 of 60 |
+| Ramps in the fourth set | 11 of 30 | 9 of 30 |
+| **Ramps in the fifth set, never seen before** | 10 of 30 | **9 of 30** |
+| Other junctions | 3 of 70 | 3 of 70 |
+
+In the fifth set cars overlap at 4 sites (8 before). They freeze or never leave at 6 (6 before), so fewer overlaps hardly
+lower the number of failing sites: one fewer in 30 is within chance. Locked-up traffic is now the main cause.
+Three sites in the fourth set and four in the fifth are within 700 m of one in an earlier set, and two in the fifth are
+within 700 m of each other.
+
+`KNOWN` in `../fifty.ts` lists the failing sites, and the test checks that the app itself notices: it then shows a warning
+and does not rank the numbers. It notices 30 of the 34. It misses three where traffic creeps without quite stopping or
+stops only after the 18 minutes it simulates, and one where a road has no way through (fifth/ramp-tucson-1).
 
 Map data © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright), Open Database License.

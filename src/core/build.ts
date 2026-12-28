@@ -18,7 +18,9 @@ export function connectPath(a: Lane, b: Lane): Pick<Connector, 'pts' | 'level' |
   const h = p.h + turn / 2
   const aside = Math.abs(-Math.sin(h) * (q.x - p.x) + Math.cos(h) * (q.y - p.y))
   const over = Math.max(dist(p, q), 3 * Math.min(a.speed, b.speed)) // three seconds of travel
-  const radius = Math.abs(turn) < 0.6 && aside < LANE_WIDTH * 1.5
+  // On fast roads that goes for wider steps too, as where a two-lane exit leaves.
+  const step = LANE_WIDTH * (Math.min(a.speed, b.speed) > 15 ? 3 : 1.5)
+  const radius = Math.abs(turn) < 0.6 && aside < step
     ? 1 / Math.max(1e-4, Math.abs(turn) / over + (4 * aside) / over ** 2)
     : new Path(pts).minRadius()
   const bend = Math.sqrt(LATERAL_ACCEL * radius)

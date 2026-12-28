@@ -1,3 +1,3 @@
 import { checkRedesigns, real } from './redesigns'
 
-checkRedesigns('Springfield', () => real('springfield', 37.25, -93.3103), ['timing', 'lanes', 'merge'])
+checkRedesigns('Springfield', () => real('springfield', 37.25, -93.3103), ['timing', 'lanes', 'ban', 'merge'])

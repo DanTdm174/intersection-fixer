@@ -77,7 +77,10 @@ export function findConflicts(paths: PathLike[]): Conflict[] {
         let hit = false
         for (const sb of samples[j]) {
           const d = dist(sa, sb)
-          if (d >= CLEARANCE || Math.abs(sa.z - sb.z) >= LEVEL_GAP) continue
+          if (d >= CLEARANCE) continue
+          // Paths into one lane meet there, whatever levels they come from.
+          const joining = A.to === B.to && sa.s > A.path.length - 10 && sb.s > B.path.length - 10
+          if (!joining && Math.abs(sa.z - sb.z) >= LEVEL_GAP) continue
           hit = true
           if (!run) run = { a: [sa.s, sa.s], b: [sb.s, sb.s], d: Infinity, point: sa }
           run.a[1] = sa.s
