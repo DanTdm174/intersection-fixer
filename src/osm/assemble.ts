@@ -1,8 +1,9 @@
 import { GraphBuilder, LANE_WIDTH as W, cut } from '../core/build'
 import { CLEARANCE, LEVEL_GAP } from '../core/conflicts'
 import { Path, dist, rad, wrap, type Vec } from '../core/geometry'
-import type { Connector, ControlRule, LaneGraph } from '../core/graph'
+import type { Lane, Connector, ControlRule, LaneGraph } from '../core/graph'
 import { assumePhases } from '../core/phases'
+import { retime } from '../redesign/timing'
 import { buildNetwork, levels, reachable, type Network } from '../core/network'
 import type { DemandSpec } from '../sim/demand'
 import type { OsmData } from './roads'
@@ -407,7 +408,7 @@ function attempt(model: SiteModel): Attempt {
             const rule = road.rule.v
             const control: ControlRule =
               j.control.v === 'signal' ? { kind: 'signal', signal: j.id }
-                : rule === 'free' && turn > rad(35) && j.in.length > 1 ? { kind: 'yield' } : { kind: rule }
+                : rule === 'free' && turn > rad(35) && j.in.length > 1 && !road.ring ? { kind: 'yield' } : { kind: rule }
             b.connect(names.get(from)![lane], outs[Math.min(outs.length - 1, first + k)], control)
           })
         }
@@ -491,9 +492,9 @@ function attempt(model: SiteModel): Attempt {
       const box = (p: Vec[]) => [Math.min(...p.map((q) => q.x)), Math.min(...p.map((q) => q.y)), Math.max(...p.map((q) => q.x)), Math.max(...p.map((q) => q.y))]
       const boxes = near.map((n) => box(n.path.pts))
       const inbound = new Set(j.in)
-      for (const c of b.graph.connectors) {
+      const mine = b.graph.connectors.filter((c) => inbound.has(laneRoad.get(c.from)!))
+      for (const c of mine) {
         const road = laneRoad.get(c.from)!
-        if (!inbound.has(road)) continue
         /** Places where a path runs into lanes it does not belong to. */
         const clips = (pts: Vec[], z: (s: number) => number) => {
           const path = new Path(pts)
@@ -541,8 +542,74 @@ function attempt(model: SiteModel): Attempt {
           stray.push({ conn: c.id, ends: [...new Set([...n.ends, key(road, 'end'), key(laneRoad.get(c.to)!, 'start')])], back })
         }
       }
+      abreast(mine, laneRoad, b.graph.lanes)
     }
     return { graph: b.graph, laneRoad, stray, join: undefined as number[] | undefined }
+  }
+
+  /** Lanes that make the same move together keep their distance all the way, instead of cutting each other off. */
+  function abreast(conns: Connector[], laneRoad: Map<string, string>, lanes: Lane[]) {
+    /** How much of a path lies over lanes other than its own two. m */
+    const over = (c: Connector, pts: Vec[], z: (s: number) => number) => {
+      const path = new Path(pts)
+      let sum = 0
+      for (const l of lanes) {
+        if (l.id === c.from || l.id === c.to) continue
+        const line = new Path(l.pts)
+        const height = levels(l, line)
+        for (let s = 0; s <= path.length; s += 1) {
+          const q = line.project(path.at(s))
+          if (q.d < CLEARANCE - 0.3 && Math.abs(height(q.s) - z(s)) < LEVEL_GAP) sum++
+        }
+      }
+      return sum
+    }
+    // An added merge lane, "#a", is the outermost.
+    const index = (lane: string) => (lane.endsWith('#a') ? 99 : Number(lane.split('#')[1]) || 0)
+    const moves = new Map<string, Connector[]>()
+    for (const c of conns) {
+      const move = `${laneRoad.get(c.from)}|${laneRoad.get(c.to)}`
+      moves.set(move, [...(moves.get(move) ?? []), c])
+    }
+    const gap = (p: Path, q: Path) => {
+      let least = Infinity
+      for (let s = 0; s <= q.length; s += 0.5) least = Math.min(least, p.project(q.at(s)).d)
+      return least
+    }
+    for (const list of moves.values()) {
+      if (list.length < 2) continue
+      const first = new Path(list[0].pts)
+      const right = wrap(first.at(first.length).h - first.at(0).h) < 0
+      // From the inside of the bend outwards, each lane is drawn beside the last.
+      list.sort((a, b) => (index(a.from) - index(b.from) || index(a.to) - index(b.to)) * (right ? -1 : 1))
+      list.forEach((c, i) => {
+        const inner = list.slice(0, i).reverse().find((q) => q.from !== c.from && q.to !== c.to)
+        if (!inner) return
+        const [p, q] = [new Path(inner.pts), new Path(c.pts)]
+        const was = gap(p, q)
+        if (was >= CLEARANCE) return
+        const local = (at: { x: number; y: number; h: number }, o: Vec) => {
+          const [dx, dy] = [o.x - at.x, o.y - at.y]
+          return [dx * Math.cos(at.h) + dy * Math.sin(at.h), dy * Math.cos(at.h) - dx * Math.sin(at.h)]
+        }
+        const [a, z] = [local(p.at(0), q.at(0)), local(p.at(p.length), q.at(q.length))]
+        const n = Math.max(8, Math.ceil(p.length))
+        const pts = Array.from({ length: n + 1 }, (_, k) => {
+          const f = k / n
+          const at = p.at(p.length * f)
+          const [along, side] = [a[0] + (z[0] - a[0]) * f, a[1] + (z[1] - a[1]) * f]
+          return { x: at.x + along * Math.cos(at.h) - side * Math.sin(at.h), y: at.y + along * Math.sin(at.h) + side * Math.cos(at.h) }
+        })
+        if (gap(p, new Path(pts)) <= was + 0.1) return
+        const high = (q: Connector, path: Path) => (q.levels ? levels({ level: [q.level, q.level], levels: q.levels }, path) : () => q.level)
+        const level = high(inner, p)
+        if (over(c, pts, level) > over(c, c.pts, high(c, q))) return
+        if (inner.levels || c.levels) {
+          c.levels = pts.map((_, k) => level((p.length * k) / n))
+        }
+        c.pts = pts
+      })
+    }
   }
 
   /** Where a ramp joins a freeway it takes the outer lanes, and through traffic stays out of any lane added for it. */
@@ -632,8 +699,10 @@ function addAccelLanes(model: SiteModel) {
 export function assemble(model: SiteModel): BuiltSite | { join: number[] } {
   const r = attempt(model)
   if (r.join) return { join: r.join }
-  const net = buildNetwork(r.graph)
-  return { model, net, graph: r.graph, demand: assumeDemand(model, net), issues: r.issues, laneRoad: r.laneRoad }
+  const demand = assumeDemand(model, buildNetwork(r.graph))
+  // Real signals are set for the traffic they get, so the assumed ones are set for the assumed traffic.
+  const graph = retime(r.graph, demand)
+  return { model, net: buildNetwork(graph), graph, demand, issues: r.issues, laneRoad: r.laneRoad }
 }
 
 /** Boundary to simulated site. Junctions too close together to have a road between them are merged. */

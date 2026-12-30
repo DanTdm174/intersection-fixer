@@ -446,7 +446,11 @@ export class Sim {
         for (const c of list) if (c.veh !== v && c.start + c.conn.path.length > c.veh.odo) room -= c.veh.length + c.veh.driver.gap
       }
     }
-    return room >= v.length + v.driver.gap
+    if (room < v.length + v.driver.gap) return false
+    // A road too short to wait on is only a stepping stone: there must be room beyond it as well.
+    if (length >= SHORTEST) return true
+    const p = this.plan(v, conn.to)
+    return p?.do !== 'take' || this.exitHasRoom(v, p.conn)
   }
 
   private into = new Map<LaneSeg, ConnSeg[]>()
@@ -587,7 +591,7 @@ export class Sim {
     const [from, to] = link.range
     // Never before there is a lane alongside to move into.
     const first = from + v.length + 1.5
-    const wait = Math.max(first, to - CHANGE_MIN - 4 - (link.side === 'left' && to - from > 32 ? 10 : 0))
+    const wait = Math.max(first, to - CHANGE_MIN - 4 - (link.side === 'left' && to - from >= 30 ? 10 : 0))
     const after = this.plan(v, link.lane)
     if (after?.do !== 'change') return wait
     // Leave room to finish this change before the next one is due.
@@ -641,9 +645,11 @@ export class Sim {
     let theirsNow = 0
     if (behind) {
       const gap = s - v.length - behind.s
-      if (gap < 1) return false
+      // Two cars standing still, each wanting the other's lane, would otherwise wait for good over a few centimetres.
+      const still = needed && v.waiting > STUCK && v.v < 0.3 && behind.veh.v < 0.3
+      if (gap < (still ? 0.5 : 1)) return false
       theirs = this.follow(behind.veh, { veh: v, gap }, this.limit(behind.veh, lane))
-      if (theirs < safe) return false
+      if (theirs < safe && !still) return false
       theirsNow = this.follow(behind.veh, behind.s < 0 ? this.leader(behind.veh) : this.leader(behind.veh, lane, behind.s), this.limit(behind.veh, lane))
     }
     if (!needed) {

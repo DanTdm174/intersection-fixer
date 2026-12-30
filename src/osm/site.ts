@@ -545,7 +545,11 @@ function readControl(net: RoadNet, j: SiteJunction, into: { id: string; arcs: Ar
     j.control = { v: 'signs', src: 'assumed' }
     return
   }
-  const rank = (c: { id: string }) => rankOf(roads.get(c.id)!.cls)
+  // A ramp gives way to the street it meets, however big its freeway; only the smallest streets give way to it.
+  const rank = (c: { id: string }) => {
+    const { cls } = roads.get(c.id)!
+    return isLink(cls) ? Math.max(rankOf(cls), rankOf('tertiary') + 0.5) : rankOf(cls)
+  }
   const top = Math.min(...into.map(rank))
   if (j.out.length === 1) {
     // Streams joining one road: the widest goes first, the others give way.

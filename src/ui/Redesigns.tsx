@@ -8,6 +8,8 @@ const count = (v: number) => Math.round(v).toLocaleString('en-US')
 
 interface Props {
   study: Study
+  /** Still finding out how much traffic to assume. */
+  checking: boolean
   shown?: string
   onShow: (id: string | undefined) => void
   onStart: () => void
@@ -18,7 +20,7 @@ interface Props {
 
 interface Row { id: string; name: string; notes: string[]; runs: RunResult[] }
 
-export function Redesigns({ study, shown, onShow, onStart, onStop, real }: Props) {
+export function Redesigns({ study, checking, shown, onShow, onStart, onStop, real }: Props) {
   const { status, designs, refused, runs, total } = study
   const done = Object.values(runs).reduce((t, r) => t + r.length, 0)
   const before = runs[BEFORE] ?? []
@@ -36,7 +38,8 @@ export function Redesigns({ study, shown, onShow, onStart, onStop, real }: Props
       {status === 'idle' && (
         <>
           <p className="text-sm text-ink/75">Tries each redesign on this site, then runs {RUNS} simulations of every one with the same cars and drivers.</p>
-          <button onClick={onStart} className={`h-11 rounded-md bg-sign px-4 font-semibold text-white hover:bg-sign-dark ${focus}`}>Find redesigns</button>
+          <button onClick={onStart} disabled={checking} className={`h-11 rounded-md bg-sign px-4 font-semibold text-white hover:bg-sign-dark disabled:opacity-60 ${focus}`}>Find redesigns</button>
+          {checking && <p className="text-sm" role="status">Checking how much traffic today’s layout can carry</p>}
         </>
       )}
       {status === 'failed' && <p className="text-sm text-[#a3271c]">The comparison stopped: {study.error} <button className="underline" onClick={onStart}>Try again</button></p>}

@@ -11,12 +11,14 @@ import { landOf } from './redesign'
 import { scaleTurns } from './redesign/layout'
 import { SimCanvas, type Pane } from './render/SimCanvas'
 import { samples, type Sample } from './samples'
+import { scaled } from './sim/carry'
 import { makeArrivals } from './sim/demand'
 import { Sim, type Metrics } from './sim/sim'
 import { sites } from './sites'
 import { JunctionEditor, Tag, junctionLabel } from './ui/Editor'
 import { Redesigns } from './ui/Redesigns'
 import { SearchBox } from './ui/SearchBox'
+import { useCarry } from './ui/useCarry'
 import { useRedesigns } from './ui/useRedesigns'
 
 /** Built for hosts that block outside requests: saved places only, no map. */
@@ -45,7 +47,7 @@ export function App() {
   const loading = useRef<AbortController>(null)
 
   const [seed, setSeed] = useState(1)
-  const [demand, setDemand] = useState(100)
+  const [picked, setPicked] = useState<number>() // the volume the user chose, in percent of the guess
   const [turning, setTurning] = useState(100)
   const [shown, setShown] = useState<string>()
   const [run, setRun] = useState(0)
@@ -66,10 +68,13 @@ export function App() {
   const { site } = built
   const net = useMemo(() => (test ? buildNetwork(test.graph) : site?.net), [test, site])
   const base = test?.demand ?? site?.demand
+  const checked = picked === undefined ? site : undefined
+  const carry = useCarry(checked?.graph, checked?.demand)
+  const demand = picked ?? (carry.status === 'done' ? carry.percent : 100)
   const spec = useMemo(() => {
     if (!base || !net) return undefined
     const turned = scaleTurns(net, base, turning / 100)
-    return { ...turned, volumes: Object.fromEntries(Object.entries(turned.volumes).map(([leg, v]) => [leg, (v * demand) / 100])) }
+    return scaled(turned, demand)
   }, [base, net, turning, demand])
   const total = spec ? Object.values(spec.volumes).reduce((a, b) => a + b, 0) : 0
 
@@ -99,6 +104,7 @@ export function App() {
     setLoad({})
     setTestId(undefined)
     setEdits(noEdits)
+    setPicked(undefined)
     setSelected(undefined)
     setJunctionId(undefined)
     setArea({ data, boundary, at: [lat, lon] })
@@ -190,7 +196,7 @@ export function App() {
         )}
 
         {showSim && (
-          <Redesigns study={study} shown={design?.id} real={!test} onStart={() => { setShown(undefined); start() }} onStop={stop}
+          <Redesigns study={study} checking={carry.status === 'checking'} shown={design?.id} real={!test} onStart={() => { setShown(undefined); start() }} onStop={stop}
             onShow={setShown} />
         )}
 
@@ -199,8 +205,9 @@ export function App() {
             <h2 className="text-lg font-bold">Traffic</h2>
             <label className="block text-sm">
               <span className="flex items-center justify-between"><span className="font-semibold">Volume <Tag src="assumed" /></span><span className="tabular-nums">{Math.round(total).toLocaleString('en-US')} veh/h</span></span>
-              <input type="range" min={25} max={200} step={5} value={demand} onChange={(e) => setDemand(+e.target.value)} className="mt-2 w-full accent-sign" />
-              {site && <span className="text-ink/75">Guessed from road class and lanes. OpenStreetMap has no traffic counts.</span>}
+              <input type="range" min={25} max={200} step={5} value={demand} onChange={(e) => setPicked(+e.target.value)} className="mt-2 w-full accent-sign" />
+              {site && <span className="block text-ink/75">Guessed from road class and lanes. OpenStreetMap has no traffic counts.</span>}
+              {carry.status === 'done' && demand < 100 && <span className="mt-1 block">{carry.jams ? `Set to ${demand}% of the guess, and today’s layout still jams in the model.` : `Set to ${demand}% of the guess. More than that jams today’s layout in the model.`}</span>}
             </label>
             <label className="block text-sm">
               <span className="flex items-center justify-between"><span className="font-semibold">Turning traffic <Tag src="assumed" /></span><span className="tabular-nums">{turning}% of the guess</span></span>

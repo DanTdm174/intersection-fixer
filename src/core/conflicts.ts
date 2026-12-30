@@ -2,6 +2,8 @@ import { Path, dist, type Vec } from './geometry'
 
 /** Paths whose centrelines come closer than this cannot be used side by side. */
 export const CLEARANCE = 2.8
+/** Drivers in neighbouring lanes making the same move can pass closer: a car is 1.9 m wide. */
+export const ABREAST = 2.3
 /** Same-level test: a full level apart never conflicts. */
 export const LEVEL_GAP = 0.5
 const STEP = 0.5
@@ -15,6 +17,16 @@ export interface PathLike {
   level: number
   /** Level along the path, where it changes. */
   zAt?: (s: number) => number
+  /** Which row of side-by-side lanes it leaves and enters, and where in the row. */
+  rows?: readonly [Place, Place]
+}
+interface Place { row: string; n: number }
+
+/** Same road in, same road out, and in the same order. */
+const together = (a: PathLike, b: PathLike) => {
+  if (!a.rows || !b.rows || a.rows.some((p, i) => p.row !== b.rows![i].row)) return false
+  const [from, to] = a.rows.map((p, i) => Math.sign(p.n - b.rows![i].n))
+  return from !== 0 && from === to
 }
 
 export interface Conflict {
@@ -54,6 +66,9 @@ export function findConflicts(paths: PathLike[]): Conflict[] {
       const [p, q] = [boxes[i], boxes[j]]
       if (p[0] - CLEARANCE > q[2] || q[0] - CLEARANCE > p[2] || p[1] - CLEARANCE > q[3] || q[1] - CLEARANCE > p[3]) continue
 
+      // Only where they stay clear of each other all the way: lanes that pinch are used one at a time.
+      const beside = together(A, B) && samples[i].every((sa) => samples[j].every((sb) => dist(sa, sb) >= ABREAST || Math.abs(sa.z - sb.z) >= LEVEL_GAP))
+      if (beside) continue
       let run: { a: [number, number]; b: [number, number]; d: number; point: Vec } | undefined
       const flush = () => {
         if (!run) return

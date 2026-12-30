@@ -2,7 +2,7 @@ import { expect, test } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { gunzipSync } from 'node:zlib'
 import { lightAt, type LaneGraph } from '../src/core/graph'
-import { buildNetwork } from '../src/core/network'
+import { buildNetwork, type Network } from '../src/core/network'
 import { importSite } from '../src/osm/assemble'
 import { projection, type OsmData } from '../src/osm/roads'
 import { suggestBoundary } from '../src/osm/site'
@@ -10,11 +10,12 @@ import { landOf, redesigns } from '../src/redesign'
 import { assignFlows } from '../src/redesign/layout'
 import { makeArrivals, type DemandSpec } from '../src/sim/demand'
 import { MEASURED, RUNS, WARMUP, Watch, runOnce, sound } from '../src/sim/batch'
+import { LEVELS, carries, scaled } from '../src/sim/carry'
 import { Sim } from '../src/sim/sim'
 
-/** Two draws of fifty junctions and three of thirty ramps, picked by rule, not by hand: see tests/fifty/README.md. */
+/** Two draws of fifty junctions and four of thirty ramps, picked by rule, not by hand: see tests/fifty/README.md. */
 export interface Pick { id: string; kind: string; city: string; lat: number; lon: number; of: number }
-const SETS = ['first', 'second', 'third', 'fourth', 'fifth']
+const SETS = ['first', 'second', 'third', 'fourth', 'fifth', 'sixth']
 /** Ids are unique within a set only, so they carry its name: "first/ramp-miami". */
 export const picks: Pick[] = SETS.flatMap((set) => (JSON.parse(readFileSync(`tests/fifty/${set}/sites.json`, 'utf8')) as Pick[]).map((p) => ({ ...p, id: `${set}/${p.id}` })))
 export const load = (id: string): OsmData => JSON.parse(gunzipSync(readFileSync(`tests/fifty/${id}.json.gz`)).toString())
@@ -25,6 +26,11 @@ export const open = (p: Pick) => {
   if (!boundary) throw new Error('No junction found near the click.')
   return { data, boundary, site: importSite(data, boundary) }
 }
+
+/** The traffic the app would start with: as much of the guess as the current layout can carry. */
+export const settle = <S extends { net: Network; demand: DemandSpec }>(site: S): S => ({
+  ...site, demand: scaled(site.demand, carries(site.net, site.demand) ?? LEVELS[LEVELS.length - 1]),
+})
 
 /** Broken promises when traffic runs through a layout. Empty means it works. */
 export function drive(graph: LaneGraph, demand: DemandSpec, seed = 1, until = WARMUP + MEASURED): string[] {
@@ -61,7 +67,8 @@ export function check(p: Pick): Outcome {
   }
   const s = attempt('import', () => open(p))
   if (s) {
-    const { site, data } = s
+    const { data } = s
+    const site = settle(s.site)
     const legs = Object.keys(site.net.entries)
     o.legs = new Set([...legs, ...Object.keys(site.graph.exits)]).size
     o.junctions = site.model.junctions.length
@@ -87,41 +94,28 @@ export function check(p: Pick): Outcome {
 export const KNOWN: Record<string, string> = {
   'fifth/ramp-albuquerque-2': 'current',
   'fifth/ramp-orlando-1': 'current',
-  'fifth/ramp-philadelphia-1': 'current',
   'fifth/ramp-sanjose-1': 'current',
-  'fifth/ramp-sanjose-2': 'meter',
-  'fifth/ramp-seattle-1': 'current',
   'fifth/ramp-washingtondc-2': 'current',
   'first/ramp-albuquerque': 'timing',
-  'first/ramp-huntsville': 'current',
-  'first/ramp-seattle': 'current',
   'first/ramp-tucson': 'lanes',
-  'first/signal-seattle': 'current',
-  'fourth/ramp-albuquerque-1': 'current',
-  'fourth/ramp-albuquerque-2': 'ban',
-  'fourth/ramp-huntsville-1': 'current',
-  'fourth/ramp-memphis-1': 'current',
-  'fourth/ramp-orlando-1': 'current',
-  'fourth/ramp-philadelphia-2': 'current',
+  'fourth/ramp-memphis-2': 'timing',
+  'fourth/ramp-orlando-1': 'timing',
   'fourth/ramp-sanjose-1': 'timing',
-  'fourth/ramp-seattle-2': 'current',
-  'fourth/ramp-washingtondc-1': 'timing',
-  'second/many-seattle': 'current',
-  'second/ramp-seattle': 'current',
+  'fourth/ramp-washingtondc-1': 'current',
   'second/ramp-washingtondc': 'current',
   'second/ring-albuquerque': 'current',
+  'sixth/ramp-albuquerque-1': 'current',
+  'sixth/ramp-memphis-1': 'current',
+  'sixth/ramp-miami-1': 'realign',
+  'sixth/ramp-sanjose-2': 'current',
+  'sixth/ramp-seattle-1': 'current',
   'third/ramp-dallas-1': 'current',
-  'third/ramp-denver-1': 'current',
-  'third/ramp-memphis-1': 'current',
-  'third/ramp-memphis-2': 'current',
+  'third/ramp-miami-1': 'current',
   'third/ramp-sanjose-2': 'current',
 }
 
-/**
- * The app gives no warning here. Traffic creeps without quite stopping, or stops only after the app's own 18 minutes;
- * at fifth/ramp-tucson-1 one road has no way through, so no cars come from it.
- */
-const UNSEEN = ['fifth/ramp-orlando-2', 'fifth/ramp-tucson-1', 'first/ramp-miami', 'third/ramp-miami-1']
+/** The app gives no warning here: one road has no way through, so no cars come from it. */
+const UNSEEN = ['fifth/ramp-tucson-1']
 
 /** An eighth of the sites, so test files can run side by side. */
 export function checkPart(k: number) {
@@ -129,7 +123,8 @@ export function checkPart(k: number) {
     const bad = KNOWN[id]
     if (UNSEEN.includes(id)) return expect(check(p).failures).not.toEqual([])
     if (!bad) return expect(check(p).failures).toEqual([])
-    const { site, data } = open(p)
+    const { site: raw, data } = open(p)
+    const site = settle(raw)
     const graph = bad === 'current' ? site.graph
       : redesigns({ graph: site.graph, net: site.net, demand: site.demand, land: landOf(data) }).designs.find((d) => d.id === bad)!.graph
     const net = buildNetwork(graph)

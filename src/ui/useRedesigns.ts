@@ -20,7 +20,7 @@ export interface Study {
 const IDLE: Study = { status: 'idle', designs: [], refused: [], runs: {}, total: 0 }
 
 /** Runs tasks on a few workers. Where workers are blocked, the page does them between frames. */
-class Pool {
+export class Pool {
   private queue: Task[] = []
   private idle: Worker[] = []
   private all: Worker[] = []

@@ -9,7 +9,7 @@ watch traffic before and after.
 npm install
 npm run dev      # local app
 npm test         # safety, flow, import and determinism checks, about a minute
-npm run test:sites  # the 190 real sites, about 10 minutes
+npm run test:sites  # the 220 real sites, about 15 minutes
 npm run build    # static site in dist/
 ```
 
@@ -36,6 +36,9 @@ background, search and new places need the network.
 5. Corrections are stored apart from the map data and applied on top of it.
 
 OpenStreetMap has no traffic counts or signal timing, so volumes, turning shares and timing are always assumed.
+Volumes are guessed from road class and lanes. If that much traffic jams today's layout in the model, the app starts at a
+lower share, down to 40%, and says so. Assumed signals are timed for the assumed traffic, and a ramp without a mapped sign
+gives way to the street it meets.
 
 ## Redesigns
 
@@ -71,18 +74,19 @@ room for a car stuck between lanes. A ramp with a freeway lane to itself joins w
 
 ## How often it fails
 
-Tested on 190 real junctions picked by a random draw ([how, and full results](tests/fifty/README.md)):
+Tested on 220 real junctions picked by a random draw ([how, and full results](tests/fifty/README.md)):
 
 | | Fail |
 |---|---|
-| Signals, stop signs, existing roundabouts, five or more legs | 3 of 70 (4%) |
-| Freeway ramp junctions the code was tuned on | 22 of 90 (24%) |
-| Freeway ramp junctions it had never seen | **9 of 30 (30%)** |
+| Signals, stop signs, existing roundabouts, five or more legs | 1 of 70 (1%) |
+| Freeway ramp junctions the code was tuned on | 15 of 120 (13%) |
+| Freeway ramp junctions it had never seen | **5 of 30 (17%)** |
 
 A site fails if cars overlap, run a red light, freeze or never leave, in the current layout or in any redesign
 offered. The third row is the one to expect at a new ramp. The 70 other junctions were also tuned on, so expect new
-ones to do somewhat worse. The app checks for overlapping and frozen cars in every run. If it finds any, it says not to trust the numbers and does not rank that layout. It can miss a jam
-that keeps creeping: it flagged 30 of the 34 failing sites.
+ones to do somewhat worse. The app checks for overlapping and frozen cars in every run. If it finds any, it says not to trust the numbers and does not rank that layout. It flagged 20
+of the 21 failing sites. Much of the drop since the last version comes from assuming less traffic where the guess jams
+today's layout: at full traffic, 11 of the 30 new ramps fail.
 
 ## Deploy
 

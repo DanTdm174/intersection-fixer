@@ -131,8 +131,11 @@ export function buildNetwork(graph: LaneGraph): Network {
     seg.from.out.push(seg)
   }
 
+  const place = rows(graph.lanes)
   const conflicts = findConflicts(
-    [...conns.values()].map((c) => ({ id: c.id, path: c.path, from: c.from.id, to: c.to.id, level: c.zAt(0), zAt: c.zAt })),
+    [...conns.values()].map((c) => ({
+      id: c.id, path: c.path, from: c.from.id, to: c.to.id, level: c.zAt(0), zAt: c.zAt, rows: [place.get(c.from.id)!, place.get(c.to.id)!] as const,
+    })),
   )
   for (const k of conflicts) {
     const a = conns.get(k.a)!
@@ -185,6 +188,19 @@ export function buildNetwork(graph: LaneGraph): Network {
   for (const [leg, ids] of Object.entries(graph.entries)) entries[leg] = ids.map(lane)
   for (const l of lanes.values()) l.loop = loopOf(l)
   return { graph, segs, lanes, conns, conflicts, plans, entries }
+}
+
+/** Lanes that lie side by side share a row; `n` counts from its left. */
+function rows(lanes: Lane[]) {
+  const byId = new Map(lanes.map((l) => [l.id, l]))
+  return new Map(lanes.map((l) => {
+    let [first, n] = [l, 0]
+    for (const seen = new Set([l.id]); first.left && byId.has(first.left) && !seen.has(first.left); n++) {
+      first = byId.get(first.left)!
+      seen.add(first.id)
+    }
+    return [l.id, { row: first.id, n }]
+  }))
 }
 
 const LOOP = 400 // m

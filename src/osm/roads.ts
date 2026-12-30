@@ -188,6 +188,7 @@ export function readRoads(data: OsmData, skip: (cls: string) => boolean = () => 
       i = j
     }
   }
+  for (const circle of circles(arcs, out, nodes)) for (const a of circle) a.ring = true
 
   // Turn restrictions that act at a single node.
   const banned = new Set<string>()
@@ -211,4 +212,34 @@ export function readRoads(data: OsmData, skip: (cls: string) => boolean = () => 
   const nexts = new Map(arcs.map((a) => [a, (out.get(a.to) ?? []).filter((b) => legal(a, b))]))
   const prevs = new Map(arcs.map((a) => [a, (into.get(a.from) ?? []).filter((b) => legal(b, a))]))
   return { nodes, arcs, out, in: into, next: (a) => nexts.get(a)!, prev: (a) => prevs.get(a)!, project, unproject }
+}
+
+const CIRCLE = 260 // m round
+
+/** Small round one-way circuits that run anticlockwise: traffic circles, whether or not the map tags them as such. */
+function circles(arcs: Arc[], out: Map<number, Arc[]>, nodes: Map<number, RoadNode>): Arc[][] {
+  const part = (a: Arc) => a.oneway && !a.cls.startsWith('motorway') && !a.nodes.some((n) => nodes.get(n)!.tags.highway === 'traffic_signals')
+  const found: Arc[][] = []
+  for (const start of arcs) {
+    if (start.ring || !part(start) || found.some((f) => f.includes(start))) continue
+    const walk = (path: Arc[], length: number): Arc[] | undefined => {
+      const last = path[path.length - 1]
+      if (last.to === start.from) return round(path, length) ? path : undefined
+      for (const a of out.get(last.to) ?? []) {
+        if (!part(a) || length + a.length > CIRCLE || path.some((q) => q.from === a.to && q !== start)) continue
+        const got = walk([...path, a], length + a.length)
+        if (got) return got
+      }
+      return undefined
+    }
+    const circle = walk([start], start.length)
+    if (circle) found.push(circle)
+  }
+  return found
+}
+
+function round(path: Arc[], length: number): boolean {
+  const pts = path.flatMap((a) => a.pts.slice(1))
+  const area = pts.reduce((t, p, i) => t + p.x * pts[(i + 1) % pts.length].y - pts[(i + 1) % pts.length].x * p.y, 0) / 2
+  return area > 0 && (4 * Math.PI * area) / length ** 2 > 0.85
 }
