@@ -9,7 +9,7 @@ watch traffic before and after.
 npm install
 npm run dev      # local app
 npm test         # safety, flow, import and determinism checks, about a minute
-npm run test:sites  # the 220 real sites, about 15 minutes
+npm run test:sites  # the 220 real sites, about 20 minutes
 npm run build    # static site in dist/
 ```
 
