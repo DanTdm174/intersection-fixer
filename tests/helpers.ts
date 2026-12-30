@@ -1,5 +1,4 @@
 import { expect, test } from 'vitest'
-import { lightAt } from '../src/core/graph'
 import { buildNetwork } from '../src/core/network'
 import { strayOverlaps } from '../src/core/build'
 import { sites } from '../src/sites'
@@ -29,7 +28,7 @@ export function checkSite(id: string) {
     const sim = new Sim(net, makeArrivals(site.demand, seed, until))
     const ranRed: string[] = []
     sim.onCross = (v, c) => {
-      if (c.signal && lightAt(c.signal, c.id, sim.time).light === 'red') ranRed.push(`#${v.id} ${c.id} at ${sim.time}`)
+      if (c.signal && sim.light(c)!.light === 'red') ranRed.push(`#${v.id} ${c.id} at ${sim.time}`)
     }
     const hit: string[] = []
     // Every car must have left within ten minutes of the last arrival.
@@ -48,7 +47,7 @@ export function checkSite(id: string) {
   test('overloaded: still no overlap or red-light running', () => {
     const sim = new Sim(net, makeArrivals(site.demand, 1, 600, 4))
     let red = 0
-    sim.onCross = (_, c) => { if (c.signal && lightAt(c.signal, c.id, sim.time).light === 'red') red++ }
+    sim.onCross = (_, c) => { if (c.signal && sim.light(c)!.light === 'red') red++ }
     const hit: string[] = []
     for (let i = 0; i < 600 / DT; i++) {
       sim.step()

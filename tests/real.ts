@@ -1,6 +1,5 @@
 import { readFileSync } from 'node:fs'
 import { expect, test } from 'vitest'
-import { lightAt } from '../src/core/graph'
 import { importSite, type BuiltSite } from '../src/osm/assemble'
 import { projection, type OsmData } from '../src/osm/roads'
 import { suggestBoundary } from '../src/osm/site'
@@ -23,7 +22,7 @@ export function drives(name: string, file: string, lat: number, lon: number) {
     const sim = new Sim(net, makeArrivals(demand, 1, 420))
     const reds: string[] = []
     sim.onCross = (v, conn) => {
-      if (conn.signal && lightAt(conn.signal, conn.id, sim.time).light === 'red') reds.push(`#${v.id} ${conn.id} at ${sim.time.toFixed(1)}`)
+      if (conn.signal && sim.light(conn)!.light === 'red') reds.push(`#${v.id} ${conn.id} at ${sim.time.toFixed(1)}`)
     }
     const hits: string[] = []
     while (sim.time < 420) {

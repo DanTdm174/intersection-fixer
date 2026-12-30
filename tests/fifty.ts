@@ -1,7 +1,7 @@
 import { expect, test } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { gunzipSync } from 'node:zlib'
-import { lightAt, type LaneGraph } from '../src/core/graph'
+import type { LaneGraph } from '../src/core/graph'
 import { buildNetwork, type Network } from '../src/core/network'
 import { importSite } from '../src/osm/assemble'
 import { projection, type OsmData } from '../src/osm/roads'
@@ -41,7 +41,7 @@ export function drive(graph: LaneGraph, demand: DemandSpec, seed = 1, until = WA
   const sim = new Sim(net, makeArrivals(demand, seed, until))
   let reds = 0
   const watch = new Watch(sim)
-  sim.onCross = (_, c) => { if (c.signal && lightAt(c.signal, c.id, sim.time).light === 'red') reds++ }
+  sim.onCross = (_, c) => { if (c.signal && sim.light(c)!.light === 'red') reds++ }
   while (sim.vehicles.length || sim.time < until) {
     sim.step()
     if (Math.round(sim.time * 10) % 10 === 0) watch.look()

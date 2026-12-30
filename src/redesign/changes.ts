@@ -39,6 +39,21 @@ export function resignal(g: LaneGraph, signal: string, demand: DemandSpec): { gr
   return { arrows: best.arrows, graph: { ...g, signals: g.signals.map((s) => (s.id === signal ? best.signal : s)) } }
 }
 
+/** Same lanes and the retimed signal's phases, but a trained policy picks which comes next from road sensors. */
+export function learned(c: Context): Result {
+  const r = retiming(c)
+  if ('no' in r) return { no: 'There is no traffic signal here to control.' }
+  const signals = r.graph.signals.map((s) => (s.phases.length > 1 ? { ...s, brain: 'learned' as const } : s))
+  if (!signals.some((s) => s.brain)) return { no: 'The signal here has only one phase, so there is nothing to choose.' }
+  return {
+    graph: { ...r.graph, signals },
+    notes: [
+      'Same lanes. Sensors count waiting and arriving cars, and a small AI model trained in this simulator picks the next green. Yellow, all-red, shortest green and longest wait are fixed rules it cannot change.',
+      'Many real signals already react to sensors. Today’s is assumed to run a fixed cycle, so the real gain may be smaller.',
+    ],
+  }
+}
+
 export function retiming({ graph, demand }: Context): Result {
   if (!graph.signals.length) return { no: 'There is no traffic signal here to retime.' }
   const time = timer(graph, demand)

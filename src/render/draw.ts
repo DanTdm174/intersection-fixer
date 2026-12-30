@@ -1,4 +1,3 @@
-import { lightAt } from '../core/graph'
 import { wrap, type Vec } from '../core/geometry'
 import type { ConnSeg, LaneSeg, Network } from '../core/network'
 import type { Sim } from '../sim/sim'
@@ -251,7 +250,7 @@ function control(ctx: CanvasRenderingContext2D, sim: Sim, l: LaneSeg) {
     ctx.strokeStyle = '#fff'
     ctx.stroke()
   } else {
-    const lights = signs.map((c) => lightAt(c.signal!, c.id, sim.time).light)
+    const lights = signs.map((c) => sim.light(c)!.light)
     const color = { green: COLORS.green, permissive: COLORS.amber, yellow: COLORS.amber, red: COLORS.red }
     lights.forEach((s, i) => {
       ctx.fillStyle = color[s]

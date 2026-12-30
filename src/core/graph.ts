@@ -48,7 +48,13 @@ export interface Phase {
   allRed: number
 }
 
-export interface Signal { id: string; phases: Phase[]; offset: number }
+export interface Signal {
+  id: string
+  phases: Phase[]
+  offset: number
+  /** Picks the next phase from road sensors instead of a fixed cycle: with trained weights, or by a plain rule. */
+  brain?: 'learned' | 'rule'
+}
 
 export interface LaneGraph {
   lanes: Lane[]

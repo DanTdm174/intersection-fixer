@@ -1,5 +1,5 @@
 import { projection, type OsmData } from '../osm/roads'
-import { retiming, turnBan, turnLanes, type Result } from './changes'
+import { learned, retiming, turnBan, turnLanes, type Result } from './changes'
 import type { Context, Land } from './layout'
 import type { LaneGraph } from '../core/graph'
 import { roundabout } from './roundabout'
@@ -12,6 +12,7 @@ export interface Refusal { id: string; name: string; why: string }
 
 const ALL: { id: string; name: string; make: (c: Context) => Result }[] = [
   { id: 'timing', name: 'Retime the signal', make: retiming },
+  { id: 'ai', name: 'AI-controlled signal', make: learned },
   { id: 'lanes', name: 'Add left-turn lanes', make: turnLanes },
   { id: 'ban', name: 'Ban some left turns', make: turnBan },
   { id: 'round1', name: 'One-lane roundabout', make: (c) => roundabout(c, 1) },

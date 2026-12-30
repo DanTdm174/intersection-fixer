@@ -1,6 +1,7 @@
 import { lightAt } from '../core/graph'
 import { boxesOverlap, wrap, type Box, type Pose } from '../core/geometry'
 import type { ConnSeg, LaneSeg, Link, Network, Seg } from '../core/network'
+import { LiveSignal, type Senses } from './brain'
 import type { Arrival, Driver } from './demand'
 import {
   COMFORT_BRAKE, DT, HARD_BRAKE, MAX_BRAKE, idm, speedBehind, speedFor, speedToStop, travelTime,
@@ -11,6 +12,7 @@ const LOOKAHEAD = 150
 const STOP_SHORT = 0.8 // where drivers stop, before the line
 const CHANGE_MIN = 12 // shortest distance over which a lane change completes
 const NEAR_MISS_TTC = 1.5
+const SENSOR = 120 // m before the line that a camera or radar covers
 const STUCK = 20 // s a stopped car waits for a gap before others stop to let it over
 const SHORTEST = 12 // m, a road that holds at least one car clear of both junctions
 
@@ -64,6 +66,8 @@ export interface Metrics {
 export interface SimOptions {
   /** Vehicles scheduled before this time are simulated but not measured. */
   warmup?: number
+  /** Weights to try instead of the shipped ones. Used in training. */
+  weights?: number[]
 }
 
 export class Sim {
@@ -85,17 +89,22 @@ export class Sim {
   private exits = 0
   private delayDone = 0
   private near = new Set<string>()
+  private live = new Map<string, LiveSignal>()
 
   constructor(readonly net: Network, readonly arrivals: Arrival[], opts: SimOptions = {}) {
     this.warmup = opts.warmup ?? 0
     this.slots = net.segs.map(() => [])
     this.active = net.segs.map(() => [])
     this.approaching = net.segs.map(() => [])
+    for (const { signal } of net.conns.values()) {
+      if (signal?.brain && !this.live.has(signal.id)) this.live.set(signal.id, new LiveSignal(signal, net, opts.weights))
+    }
   }
 
   step() {
     this.spawn()
     this.index()
+    for (const s of this.live.values()) s.update(this.time, this.senses)
     this.releaseClaims()
     this.makeClaims()
     this.changeLanes()
@@ -238,7 +247,31 @@ export class Sim {
 
   // ---- junction control -------------------------------------------------------------------------
 
-  private light = (c: ConnSeg) => (c.signal ? lightAt(c.signal, c.id, this.time) : undefined)
+  light = (c: ConnSeg) => (c.signal ? this.live.get(c.signal.id)?.light(c.id, this.time) ?? lightAt(c.signal, c.id, this.time) : undefined)
+
+  private readonly senses: Senses = {
+    lane: (lane) => {
+      const seen = new Set<Vehicle>()
+      let [stopped, moving, near] = [0, 0, false]
+      for (const c of lane.out) {
+        const count = (veh: Vehicle, d: number) => {
+          if (d < 0 || d > SENSOR || seen.has(veh)) return
+          seen.add(veh)
+          if (veh.v < 2) stopped++
+          else moving++
+          if (d < 5 + 2.5 * veh.v) near = true
+        }
+        for (const { veh, d } of this.approaching[c.i]) count(veh, d)
+        for (const { veh, start } of this.active[c.i]) count(veh, start - veh.odo)
+      }
+      return { stopped, moving, near }
+    },
+    // How much of the first stretch of a road is taken by cars that are hardly moving.
+    full: (lane) => {
+      const reach = Math.min(60, lane.path.length)
+      return Math.min(1, this.slots[lane.i].reduce((t, q) => t + (q.s < reach && q.veh.v < 2 ? q.veh.length + 2 : 0), 0) / reach)
+    },
+  }
 
   /** Right-of-way rank right now; 0 = may not go at all. */
   private rank(c: ConnSeg): number {

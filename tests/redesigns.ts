@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'vitest'
-import { lightAt, type LaneGraph } from '../src/core/graph'
+import type { LaneGraph } from '../src/core/graph'
 import { buildNetwork } from '../src/core/network'
 import { landOf, redesigns } from '../src/redesign'
 import { assignFlows, type Context } from '../src/redesign/layout'
@@ -23,7 +23,7 @@ export function safe(graph: LaneGraph, demand: Context['demand'], seed = 1, unti
   expect(assignFlows(net, demand).lost).toEqual([])
   const sim = new Sim(net, makeArrivals(demand, seed, until))
   const reds: string[] = []
-  sim.onCross = (v, c) => { if (c.signal && lightAt(c.signal, c.id, sim.time).light === 'red') reds.push(`#${v.id} ${c.id}`) }
+  sim.onCross = (v, c) => { if (c.signal && sim.light(c)!.light === 'red') reds.push(`#${v.id} ${c.id}`) }
   const hits: string[] = []
   while (sim.vehicles.length || sim.time < until) {
     sim.step()
@@ -45,7 +45,7 @@ export function checkRedesigns(name: string, get: () => Context, expected: strin
     const { designs, refused } = redesigns(c)
     test('offers what fits and says why the rest does not', () => {
       expect(designs.map((d) => d.id)).toEqual(expected)
-      expect(designs.length + refused.length).toBe(13)
+      expect(designs.length + refused.length).toBe(14)
       for (const r of refused) expect(r.why.length).toBeGreaterThan(10)
       expect(JSON.stringify(c.graph)).toBe(before)
     })
