@@ -89,7 +89,12 @@ So on unseen ramps most of the gain comes from assuming less traffic. Five sites
 an earlier set, two of them the same junction. In all, 21 of the 220 fail. Freezes are left at 5 of them; overlapping cars
 are the main cause again.
 
+## With the AI-controlled signal
+
+It was added later as one more design, and cars freeze or overlap with it alone at 5 sites, so 26 of the 220 now fail: 2 of 70
+other junctions, 19 of the 120 ramps in the first five sets and 6 of 30 in the sixth. The other 21 are the same as before.
+
 `KNOWN` in `../fifty.ts` lists the failing sites, and the test checks that the app itself notices: it then shows a warning
-and does not rank the numbers. It notices 20 of the 21. It misses one where a road has no way through (fifth/ramp-tucson-1).
+and does not rank the numbers. It notices 25 of the 26. It misses one where a road has no way through (fifth/ramp-tucson-1).
 
 Map data © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright), Open Database License.

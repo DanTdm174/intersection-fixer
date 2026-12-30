@@ -3,7 +3,13 @@ import type { ConnSeg, LaneSeg, Network } from '../core/network'
 import trained from './brain.json'
 
 /** What road sensors tell about one lane at a stop line. Never where a car is going, which no sensor knows. */
-export interface Sensed { stopped: number; moving: number; near: boolean }
+export interface Sensed {
+  stopped: number
+  moving: number
+  near: boolean
+  /** How long the car at the line has been kept waiting there. s */
+  stood: number
+}
 export interface Senses { lane: (l: LaneSeg) => Sensed; full: (l: LaneSeg) => number }
 
 export const FEATURES = 11
@@ -31,6 +37,8 @@ export function score(w: number[], f: number[]): number {
 const MIN_GREEN = 7 // s
 const MAX_GREEN = 70 // s, while someone else waits
 const MAX_WAIT = 110 // s before a waiting phase must go next
+const TOO_LONG = 120 // s at the line, after which a car is seen off before anything else
+const HOLD = 40 // s of green at most to see it off
 const THINK = 1 // s between decisions
 
 interface Plan { phase: Phase; lanes: { lane: LaneSeg; share: number }[]; beyond: LaneSeg[] }
@@ -87,7 +95,10 @@ export class LiveSignal {
     })
     const green = time - this.since
     if (green < MIN_GREEN || this.called.every((c) => c === undefined)) return
-    const waits = this.called.map((c) => (c === undefined ? 0 : time - c))
+    // A short green can end before the junction is clear enough for the first car, so being given one is not being served.
+    const stood = cars.map((lanes) => Math.max(0, ...lanes.map((l) => l.stood)))
+    if (stood[this.now] > TOO_LONG && green < HOLD) return
+    const waits = this.called.map((c, i) => (c === undefined ? 0 : Math.max(time - c, stood[i] > TOO_LONG ? stood[i] : 0)))
     const longest = waits.indexOf(Math.max(...waits))
     if (waits[longest] > MAX_WAIT) return this.go(longest, time)
     const all = cars.map((lanes) => lanes.reduce((t, l) => t + l.stopped * l.share, 0))

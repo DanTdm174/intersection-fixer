@@ -45,6 +45,7 @@ gives way to the street it meets.
 Each redesign takes any lane graph and returns a new one, or the reason it does not work there.
 
 - **Retime the signal**: phases and green times with the least delay by the Highway Capacity Manual formula, for the volumes on screen. Cycles run 60 to 140 seconds. It never tries the simulator, so it is not tuned on the runs that judge it. Every design with a signal gets the same treatment, so road changes are not credited with what timing alone can do.
+- **AI-controlled signal**: same lanes and phases as the retimed signal, but a small trained model picks the next green from what road sensors could count. See [how it was trained and tested](train/README.md).
 - **Add left-turn lanes**: where left turns share a lane, the approach is long enough and the wider road clears its neighbours.
 - **Ban some left turns**: only where every driver still has a way round inside the site.
 - **Roundabout**, one or two lanes: any number and angle of legs, if they are far enough apart, the circle fits, and no entry gets over 125% of what the Highway Capacity Manual says it can take.
@@ -78,15 +79,15 @@ Tested on 220 real junctions picked by a random draw ([how, and full results](te
 
 | | Fail |
 |---|---|
-| Signals, stop signs, existing roundabouts, five or more legs | 1 of 70 (1%) |
-| Freeway ramp junctions the code was tuned on | 15 of 120 (13%) |
-| Freeway ramp junctions it had never seen | **5 of 30 (17%)** |
+| Signals, stop signs, existing roundabouts, five or more legs | 2 of 70 (3%) |
+| Freeway ramp junctions the code was tuned on | 19 of 120 (16%) |
+| Freeway ramp junctions it had never seen | **6 of 30 (20%)** |
 
 A site fails if cars overlap, run a red light, freeze or never leave, in the current layout or in any redesign
 offered. The third row is the one to expect at a new ramp. The 70 other junctions were also tuned on, so expect new
-ones to do somewhat worse. The app checks for overlapping and frozen cars in every run. If it finds any, it says not to trust the numbers and does not rank that layout. It flagged 20
-of the 21 failing sites. Much of the drop since the last version comes from assuming less traffic where the guess jams
-today's layout: at full traffic, 11 of the 30 new ramps fail.
+ones to do somewhat worse. The app checks for overlapping and frozen cars in every run. If it finds any, it says not to trust the numbers and does not rank that layout. It flagged 25
+of the 26 failing sites. At 5 of them only the AI-controlled signal fails. Much of the drop since the last version comes from assuming less traffic where the guess jams
+today's layout: at full traffic, 11 of the 30 new ramps failed, not counting the AI-controlled signal.
 
 ## Deploy
 
@@ -100,7 +101,7 @@ public even when the repository is private.
 - Left turns across three lanes or more are assumed to have their own arrow.
 - Cars only: no trucks, pedestrians or bikes. No right turn on red. Fixed-time signals.
 - IDM drivers avoid crashes by design, so near misses only compare designs. They do not predict crashes.
-- Today's signal timing is assumed, so gains over it are too.
+- Today's signal timing is assumed, so gains over it are too. Every signal is assumed to run a fixed cycle. Many real ones already react to sensors, so the AI-controlled signal would gain less there.
 - Minor streets around an interchange are left out, and the app says which.
 - Turns that do not fit the mapped lanes are left out or marked, and listed with the confidence level.
 - Some right-turn slip lanes are folded into the main junction and wait for its signal.

@@ -9,6 +9,7 @@
     "preview": "vite preview",
     "test": "vitest run --exclude 'tests/fifty-*'",
     "test:sites": "vitest run tests/fifty-",
+    "train": "vite build --ssr train/train.ts --outDir train/build --logLevel error && node train/build/train.js",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

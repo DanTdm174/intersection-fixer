@@ -252,7 +252,7 @@ export class Sim {
   private readonly senses: Senses = {
     lane: (lane) => {
       const seen = new Set<Vehicle>()
-      let [stopped, moving, near] = [0, 0, false]
+      let [stopped, moving, near, stood] = [0, 0, false, 0]
       for (const c of lane.out) {
         const count = (veh: Vehicle, d: number) => {
           if (d < 0 || d > SENSOR || seen.has(veh)) return
@@ -260,11 +260,12 @@ export class Sim {
           if (veh.v < 2) stopped++
           else moving++
           if (d < 5 + 2.5 * veh.v) near = true
+          if (d < STOP_SHORT + 1) stood = Math.max(stood, veh.waiting)
         }
         for (const { veh, d } of this.approaching[c.i]) count(veh, d)
         for (const { veh, start } of this.active[c.i]) count(veh, start - veh.odo)
       }
-      return { stopped, moving, near }
+      return { stopped, moving, near, stood }
     },
     // How much of the first stretch of a road is taken by cars that are hardly moving.
     full: (lane) => {
